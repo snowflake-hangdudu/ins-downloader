@@ -23,6 +23,8 @@
     creatorFolders: false,
     carouselFolders: false,
     saveMetadata: false,
+    imageConvert: 'original',
+    keepOriginalImages: true,
     zipPackaging: false,
     validateMedia: false
   };
@@ -1085,6 +1087,12 @@
       }));
       switchRow(form, t('saveMetadata') || 'Save metadata', prefs.saveMetadata === true, (checked) => saveSettings({ saveMetadata: checked }));
       switchRow(form, t('zipPackaging') || 'ZIP packaging', prefs.zipPackaging === true, (checked) => saveSettings({ zipPackaging: checked }));
+      fieldSelect(form, t('imageConvert') || 'Image convert', prefs.imageConvert || 'original', [
+        ['original', t('imageConvertOriginal') || 'Original'],
+        ['jpeg', 'JPEG'],
+        ['png', 'PNG'],
+        ['webp', 'WebP']
+      ], (value) => saveSettings({ imageConvert: value }));
       switchRow(form, t('validateMedia') || 'Probe video headers', prefs.validateMedia === true, (checked) => saveSettings({ validateMedia: checked }));
       const field = document.createElement('label');
       field.className = 'wb-field';
@@ -1117,7 +1125,7 @@
       dirField.append(dirSpan, dirInput);
       const mediaNote = document.createElement('p');
       mediaNote.className = 'wb-meta';
-      mediaNote.textContent = t('mediaProcessingUnavailable') || 'Audio extract / image convert are not available in this MV3 build.';
+      mediaNote.textContent = t('imageConvertNote') || 'Image convert uses local canvas (JPEG/PNG/WebP) and keeps the original by default. Audio extract is not available in this build.';
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'wb-btn wb-btn-primary';

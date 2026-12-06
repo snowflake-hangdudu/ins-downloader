@@ -24,6 +24,8 @@
     carouselFolders: false,
     saveMetadata: false,
     zipPackaging: false,
+    imageConvert: 'original',
+    keepOriginalImages: true,
     validateMedia: false
   };
   if (document.getElementById('instagram-dl-root')) return;
@@ -1121,6 +1123,36 @@
     }
   }
 
+  async function convertImageResource(url, format) {
+    const mime = format === 'png' ? 'image/png' : (format === 'webp' ? 'image/webp' : 'image/jpeg');
+    const response = await fetch(url, { credentials: 'include', cache: 'no-store' });
+    if (!response.ok) throw new Error('image fetch ' + response.status);
+    const blob = await response.blob();
+    if (!/^image\//i.test(blob.type) && blob.size < 32) throw new Error('not an image');
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('canvas unavailable');
+      ctx.drawImage(bitmap, 0, 0);
+      const out = await new Promise((resolve, reject) => {
+        canvas.toBlob((result) => result ? resolve(result) : reject(new Error('encode failed')), mime, 0.92);
+      });
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || new Error('read failed'));
+        reader.readAsDataURL(out);
+      });
+      if (dataUrl.length > 12 * 1024 * 1024) throw new Error('converted image too large');
+      return { dataUrl, width: bitmap.width, height: bitmap.height };
+    } finally {
+      bitmap.close?.();
+    }
+  }
+
   async function enqueueMedia(post, items, options) {
     const opts = options || {};
     if ((opts.queue || 'current') === 'current') {
@@ -1133,10 +1165,28 @@
     if (prefs.zipPackaging === true && items.length > 1 && opts.zip !== false) {
       return enqueueAsZip(post, items);
     }
+    const convert = ['jpeg', 'png', 'webp'].includes(prefs.imageConvert) ? prefs.imageConvert : '';
     const tasks = [];
+    let converted = 0;
     for (const media of items) {
       const resource = pickResource(media);
       if (!resource?.url) continue;
+      if (convert && media.type !== 'video' && media.type !== 'cover') {
+        try {
+          const image = await convertImageResource(resource.url, convert);
+          const filename = (await taskFilename(post, media, resource)).replace(/\.[a-z0-9]{1,8}$/i, '') + '.' + (convert === 'jpeg' ? 'jpg' : convert);
+          const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
+            dataUrl: image.dataUrl,
+            filename: Model.folderPrefix(prefs, post) + filename.replace(/^.*\//, ''),
+            saveAs: prefs.downloadLocation === 'ask'
+          });
+          if (!saved?.ok) throw new Error(saved?.error || 'convert failed');
+          converted += 1;
+          if (prefs.keepOriginalImages === false) continue;
+        } catch (error) {
+          setStatus((t('imageConvertFailed') || 'Image convert failed; downloading original.') + ' ' + (error?.message || ''), 'warn');
+        }
+      }
       const key = downloadKey(post, media);
       tasks.push({
         id: 'ig-' + key + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
@@ -1179,6 +1229,10 @@
       });
     }
     if (!tasks.length) {
+      if (converted) {
+        setStatus((t('imageConverted') || 'Image converted') + ' · ' + converted, 'info');
+        return { added: converted };
+      }
       setStatus(t('noResource'), 'warn');
       return { added: 0 };
     }
@@ -2107,12 +2161,14 @@
     let invalid = 0;
     let skipped = 0;
     let cancelled = 0;
+    let seen = 0;
     try {
       for (const chosen of selected) {
         if (creatorScan.stopRequested || creatorPosts !== source || snapshot.kind !== 'profile') {
-          cancelled += selected.length - (added + duplicate + invalid + skipped + cancelled);
+          cancelled += selected.length - seen;
           break;
         }
+        seen += 1;
         let post = source.get(chosen.shortcode || chosen.id) || chosen;
         if (!creatorReady(post) && post.shortcode) {
           const result = await resolveCreatorDetail(post).catch(() => null);
@@ -2581,6 +2637,41 @@
         status.textContent = t('saved');
       } catch (err) {
         metaToggle.checked = prefs.saveMetadata === true;
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
+    const zipRow = node(root, 'label', 'ig-dl-ad-setting');
+    const zipToggle = node(zipRow, 'input', '');
+    zipToggle.type = 'checkbox';
+    zipToggle.checked = prefs.zipPackaging === true;
+    const zipText = node(zipRow, 'span', 'ig-dl-ad-setting-text');
+    node(zipText, 'strong', 'ig-dl-ad-setting-title', t('zipPackaging') || 'ZIP packaging');
+    node(zipText, 'span', 'ig-dl-ad-setting-hint', t('zipPackagingHint') || 'Pack multiple files into one ZIP. Oversized packs are refused.');
+    zipToggle.addEventListener('change', async () => {
+      try {
+        await savePrefs({ zipPackaging: zipToggle.checked });
+        status.textContent = t('saved');
+      } catch (err) {
+        zipToggle.checked = prefs.zipPackaging === true;
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
+    const convertRow = node(root, 'label', 'ig-dl-settings-row');
+    node(convertRow, 'span', '', t('imageConvert') || 'Image convert');
+    const convertWrap = node(node(convertRow, 'span', 'ig-dl-settings-control'), 'span', 'ig-dl-settings-select-wrap');
+    const convertSelect = node(convertWrap, 'select', 'ig-dl-settings-select');
+    [['original', 'imageConvertOriginal'], ['jpeg', 'JPEG'], ['png', 'PNG'], ['webp', 'WebP']].forEach(([value, label]) => {
+      node(convertSelect, 'option', '', value === 'original' ? (t(label) || 'Original') : label).value = value;
+    });
+    convertSelect.value = prefs.imageConvert || 'original';
+    convertSelect.addEventListener('change', async () => {
+      try {
+        await savePrefs({ imageConvert: convertSelect.value });
+        status.textContent = t('saved');
+      } catch (err) {
+        convertSelect.value = prefs.imageConvert || 'original';
         status.textContent = err?.message || t('themeSaveFailed');
       }
     });

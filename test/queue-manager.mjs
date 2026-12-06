@@ -263,12 +263,10 @@ assert.ok(!String(stored['instagram-dl-tasks-v1'][0].filename || '').includes('.
 const unrelated = await new Promise(resolve => listeners.determiningFilename[0]({ ...nativeItems.get(1), byExtensionId: 'another-extension' }, resolve));
 assert.equal(unrelated, undefined, 'do not rename downloads owned by another extension');
 const secondAdd = send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1002', 'task-1002')] });
-await new Promise((resolve) => setTimeout(resolve, 20));
-assert.equal(stored['instagram-dl-tasks-v1'].some((item) => item.postId === '1002'), false, 'serial queue waits');
-firstGate.resolve();
 await secondAdd;
-await waitFor(() => stored['instagram-dl-tasks-v1'].some((item) => item.postId === '1002'), 'second insert');
-
+assert.equal(stored['instagram-dl-tasks-v1'].some((item) => item.postId === '1002'), true, 'queue add stays available during native download');
+assert.equal(nativeOptions.length, 1, 'concurrency cap holds the next download');
+firstGate.resolve();
 nativeItems.get(1).state = 'complete';
 nativeItems.get(1).bytesReceived = 100;
 listeners.downloadsChanged.forEach((listener) => listener({ id: 1, state: { current: 'complete' } }));

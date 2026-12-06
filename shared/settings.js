@@ -100,6 +100,8 @@
       carouselFolders: raw?.carouselFolders === true,
       saveMetadata: raw?.saveMetadata === true,
       zipPackaging: raw?.zipPackaging === true,
+      imageConvert: ['original', 'jpeg', 'png', 'webp'].includes(raw?.imageConvert) ? raw.imageConvert : 'original',
+      keepOriginalImages: raw?.keepOriginalImages !== false,
       validateMedia: raw?.validateMedia === true,
       panelLayout: ['auto', 'standard', 'compact'].includes(raw?.panelLayout) ? raw.panelLayout : 'auto',
       imageQuality: raw?.imageQuality === 'display' ? 'display' : 'highest',
