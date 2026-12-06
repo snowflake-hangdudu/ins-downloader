@@ -572,6 +572,10 @@
       resolveQueue.length = 0;
       resolveControllers.forEach((controller) => controller.abort());
     }
+    if (event.data.type === 'CLEAR_DETAIL_CACHE') {
+      detailCache.clear();
+      detailFailures.clear();
+    }
     if (event.data.type === 'RESOLVE_POSTS') {
       resolveEpoch = Number(event.data.epoch) || resolveEpoch;
       (Array.isArray(event.data.posts) ? event.data.posts : []).forEach((post) => {

@@ -1,6 +1,6 @@
 {
   "name": "ins-downloader",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "Instagram Downloader - Photos, Videos & Reels",
   "scripts": {

@@ -86,12 +86,17 @@ $('btn-open-panel').onclick = async () => {
   finally { opening = false; renderLanguage(isInstagramUrl(targetTab?.url)); }
 };
 $('btn-open-workbench').onclick = async () => {
-  const url = EXT.runtime.getURL('workbench/index.html');
   try {
-    await EXT.tabs.create({ url });
+    const result = await DownloaderKit.runtime.sendMessage({ type: 'INSTAGRAM_DL_OPEN_WORKBENCH' }, EXT);
+    if (result?.ok === false) throw new Error(result.error || 'Workbench unavailable');
     window.close();
   } catch (_) {
-    window.open(url, '_blank', 'noopener');
+    try {
+      await EXT.tabs.create({ url: EXT.runtime.getURL('workbench/index.html') });
+      window.close();
+    } catch (error) {
+      console.warn('[instagram-popup] open workbench failed', error);
+    }
   }
 };
 $('btn-refresh-page').onclick = async () => {

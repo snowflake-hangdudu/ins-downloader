@@ -403,8 +403,10 @@
       if (prefs.carouselFolders && multi && shortcode) parts.push(shortcode);
       if (parts.length) parts.unshift('Instagram');
     }
-    if (!custom && layout !== 'flat' && layout !== 'author-shortcode' && layout !== 'archive'
-      && prefs?.carouselFolders !== false && multi && shortcode && parts.length
+    // Only nest by shortcode when the user explicitly enabled carousel folders.
+    // Named layouts like "author" must not surprise-add a post subdirectory.
+    if (!custom && layout !== 'author-shortcode' && layout !== 'archive'
+      && prefs?.carouselFolders === true && multi && shortcode && parts.length
       && !parts.includes(shortcode)) {
       parts.push(shortcode);
     }
@@ -547,6 +549,9 @@
     let url;
     try { url = new URL(raw, 'https://www.instagram.com/'); }
     catch (_) { return { kind: 'unsupported', reason: 'invalidUrl', url: raw }; }
+    if (url.protocol !== 'https:') {
+      return { kind: 'unsupported', reason: 'invalidProtocol', url: raw };
+    }
     if (!isInstagramHost(url.hostname)) {
       return { kind: 'unsupported', reason: 'invalidHost', url: raw };
     }
@@ -558,6 +563,7 @@
     if (parts.length >= 3 && isUsername(parts[0])
       && (parts[1] === 'p' || parts[1] === 'reel' || parts[1] === 'reels')
       && isShortcode(parts[2])) {
+      if (parts.length > 3) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
       return {
         kind: parts[1] === 'p' ? 'post' : 'reel',
         shortcode: parts[2],
@@ -566,18 +572,22 @@
       };
     }
     if (parts[0] === 'p' && isShortcode(parts[1])) {
+      if (parts.length > 2) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
       return { kind: 'post', shortcode: parts[1], url: url.href };
     }
     if ((parts[0] === 'reel' || parts[0] === 'reels' || parts[0] === 'tv') && parts[1] && parts[1] !== 'audio') {
       if (!isShortcode(parts[1])) return { kind: 'unsupported', reason: 'invalidShortcode', url: url.href };
+      if (parts.length > 2) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
       return { kind: 'reel', shortcode: parts[1], url: url.href };
     }
     if (parts[0] === 'stories') {
       if (parts[1] === 'highlights') {
         const highlightId = parts[2] || '';
-        if (highlightId && !isStoryId(highlightId)) {
+        if (!highlightId) return { kind: 'unsupported', reason: 'incompletePath', url: url.href };
+        if (!isStoryId(highlightId)) {
           return { kind: 'unsupported', reason: 'invalidHighlight', url: url.href };
         }
+        if (parts.length > 3) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
         return { kind: 'highlight', highlightId, url: url.href };
       }
       if (!parts[1] || !isUsername(parts[1])) {
@@ -587,6 +597,7 @@
       if (storyId && !isStoryId(storyId)) {
         return { kind: 'unsupported', reason: 'invalidStory', url: url.href };
       }
+      if (parts.length > 3) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
       return { kind: 'story', username: parts[1], storyId, url: url.href };
     }
     if (parts[0] === 'reels' && !parts[1]) return { kind: 'feed', url: url.href };
@@ -618,6 +629,10 @@
     }
     if (section === 'highlights') {
       const highlightId = parts[2] || '';
+      if (!highlightId || !isStoryId(highlightId)) {
+        return { kind: 'unsupported', reason: highlightId ? 'invalidHighlight' : 'incompletePath', url: url.href };
+      }
+      if (parts.length > 3) return { kind: 'unsupported', reason: 'extraPath', url: url.href };
       return { kind: 'highlight', username: parts[0], highlightId, url: url.href };
     }
     return { kind: 'unsupported', reason: section || 'unsupported', url: url.href };
@@ -661,12 +676,16 @@
       };
     }
     if (route.kind === 'highlight') {
+      // Never stamp the route highlightId onto unrelated stories (group vs item IDs differ).
       const matched = stories.filter((item) => {
-        if (route.highlightId && item.highlightId && String(item.highlightId) !== String(route.highlightId)) return false;
-        return true;
+        if (!route.highlightId) return false;
+        if (item.highlightId && String(item.highlightId) !== String(route.highlightId)) return false;
+        return storyIdentityMatch(item, route.highlightId)
+          || String(item.highlightId || '') === String(route.highlightId);
       }).map((item) => ({ ...item, kind: 'highlight', highlightId: item.highlightId || route.highlightId || '' }));
       if (route.highlightId) {
-        const exact = matched.find((item) => storyIdentityMatch(item, route.highlightId)) || null;
+        const exact = matched.find((item) => storyIdentityMatch(item, route.highlightId)
+          || String(item.highlightId || '') === String(route.highlightId)) || null;
         if (!exact) {
           return { kind: 'highlight', highlightId: route.highlightId, url: route.url, reason: 'identityMismatch', post: null, stories: matched, creator };
         }
@@ -679,7 +698,7 @@
           creator: exact.author || creator
         };
       }
-      return { kind: 'highlight', url: route.url, post: null, reason: 'unrecognized', stories: matched, creator };
+      return { kind: 'highlight', url: route.url, post: null, reason: 'unrecognized', stories: [], creator };
     }
     if (route.kind === 'explore') {
       return { kind: 'explore', url: route.url, post: null, reason: 'unrecognized', creator, stories: [], posts };

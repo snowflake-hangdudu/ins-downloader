@@ -198,12 +198,16 @@ assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/highlights/12
 assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/highlights/12345/').highlightId, '12345');
 assert.equal(Model.routeFromUrl('https://www.instagram.com/explore/').kind, 'explore');
 assert.equal(Model.routeFromUrl('https://www.instagram.com/live/abc/').kind, 'unsupported');
+assert.equal(Model.routeFromUrl('http://www.instagram.com/p/ABCDEF/').kind, 'unsupported');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/p/ABCDEF/extra/').kind, 'unsupported');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/highlights/').kind, 'unsupported');
 const highlightMiss = Model.snapshotFromCollected(
   Model.routeFromUrl('https://www.instagram.com/stories/highlights/999/'),
   { posts: new Map(), stories: [{ id: '111', author: { username: 'alice' }, media: [{ id: 'm1', index: 1 }] }], creators: [] }
 );
 assert.equal(highlightMiss.post, null);
 assert.equal(highlightMiss.reason, 'identityMismatch');
+assert.equal(highlightMiss.stories.length, 0, 'unrelated stories must not inherit highlightId');
 assert.equal(Model.routeFromUrl('https://evil.example/p/ABCDE1/').kind, 'unsupported');
 assert.equal(Model.routeFromUrl('https://www.instagram.com/%zz/').kind, 'unsupported');
 const staleProfile = collect({ item: singleImage });

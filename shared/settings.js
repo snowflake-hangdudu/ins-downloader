@@ -47,6 +47,8 @@
     if (!/^[a-z0-9]{1,10}$/.test(ext)) throw new Error(err('invalidFileFormat', 'Invalid file format'));
     const publishDate = meta.publishDate || meta.date || 'unknown-date';
     const downloadDate = meta.downloadDate || new Date().toISOString().slice(0, 10);
+    const dateToken = String(publishDate || 'unknown-date');
+    const knownDate = /^\d{4}-\d{2}(?:-\d{2})?$/.test(dateToken);
     const values = {
       title: meta.title || 'untitled',
       author: meta.author || '',
@@ -60,10 +62,10 @@
       likes: meta.likes == null ? '' : meta.likes,
       comments: meta.comments == null ? '' : meta.comments,
       type: meta.type || '',
-      year: String(publishDate).slice(0, 4) || 'unknown-date',
-      month: String(publishDate).slice(0, 7) || 'unknown-date',
-      date: publishDate,
-      publishDate,
+      year: knownDate ? dateToken.slice(0, 4) : 'unknown-date',
+      month: knownDate ? dateToken.slice(0, 7) : 'unknown-date',
+      date: knownDate ? dateToken : 'unknown-date',
+      publishDate: knownDate ? dateToken : 'unknown-date',
       downloadDate,
       format: ext
     };

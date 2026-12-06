@@ -61,10 +61,14 @@
   }
   function stopCreatorSession() {
     creatorScan.stopRequested = true;
-    if (['discovering', 'resolving'].includes(creatorScan.state)) creatorScan.state = 'stopping';
+    if (['discovering', 'resolving', 'stopping'].includes(creatorScan.state)) creatorScan.state = 'stopping';
     creatorPrepareToken += 1;
     creatorPreparing = false;
+    resolveEpoch += 1;
     window.postMessage({ source: CONTENT_SOURCE, type: 'CANCEL_RESOLVE' }, location.origin);
+    // Settle immediately so UI is not left busy after token invalidation (FIX-003).
+    if (creatorScan.state === 'stopping') creatorScan.state = 'stopped';
+    scheduleRenderCreator(true);
   }
   function categoryPosts() {
     const ids = creatorCategories.get(creatorCategory()) || new Set();
@@ -93,15 +97,29 @@
     return true;
   }
   function invalidateScopedCaches(reason) {
+    const previousScope = activeScopeKey;
     resourceCache.clear();
+    creatorCaches.clear();
+    creatorPosts.clear();
+    creatorCategories.clear();
+    selectedPosts.clear();
+    creatorKey = '';
     viewedPost = null;
     viewedPostArticle = null;
     viewedPostLoading = false;
     viewedPostToken += 1;
     selectedMedia = new Set();
     mediaSelectionPost = '';
+    creatorPrepareToken += 1;
+    resolveEpoch += 1;
+    creatorScan = { id: '', state: 'idle', stopRequested: false };
+    creatorPreparing = false;
     window.postMessage({ source: CONTENT_SOURCE, type: 'CANCEL_RESOLVE' }, location.origin);
-    send('INSTAGRAM_DL_CACHE_CLEAR_SCOPE', { reason: reason || 'scope-changed' }).catch(() => {});
+    window.postMessage({ source: CONTENT_SOURCE, type: 'CLEAR_DETAIL_CACHE' }, location.origin);
+    send('INSTAGRAM_DL_CACHE_CLEAR_SCOPE', {
+      reason: reason || 'scope-changed',
+      scopeKey: previousScope || undefined
+    }).catch(() => {});
   }
   function syncViewerScope() {
     const next = currentScopeKey();
@@ -930,17 +948,17 @@
       if (route.username && post.author?.username
         && route.username.toLowerCase() !== String(post.author.username).toLowerCase()) return false;
       if (route.storyId) return Model.storyIdentityMatch(post, route.storyId);
-      return Boolean(post.media?.length || post.id);
+      return false;
     }
     if (route.kind === 'highlight') {
+      if (!route.highlightId && !route.storyId) return false;
       if (route.highlightId && post.highlightId && String(post.highlightId) !== String(route.highlightId)) return false;
-      if (route.storyId || route.highlightId) {
-        return Model.storyIdentityMatch(post, route.storyId || route.highlightId) || Boolean(post.media?.length);
-      }
-      return Boolean(post.media?.length || post.id);
+      const target = route.storyId || route.highlightId;
+      return Model.storyIdentityMatch(post, target)
+        || (route.highlightId && String(post.highlightId || '') === String(route.highlightId));
     }
-    if (route.kind === 'explore') return Boolean(post.shortcode || post.media?.length);
-    if (route.kind === 'feed') return Boolean(post.shortcode || post.media?.length);
+    if (route.kind === 'explore') return Boolean(post.shortcode && selectedMedia.size);
+    if (route.kind === 'feed') return Boolean(post.shortcode && (viewedPost?.shortcode === post.shortcode || selectedMedia.size));
     if (route.kind === 'profile') return Boolean(post.shortcode);
     return false;
   }
@@ -1000,7 +1018,8 @@
     await filenameSave.catch(() => {});
     const format = mediaExt(media, resource);
     const quality = resource?.width && resource?.height ? (resource.width + 'x' + resource.height) : '';
-    const publishDate = post?.publishTime ? String(post.publishTime).slice(0, 10) : 'unknown-date';
+    const rawPublish = post?.publishTime ? String(post.publishTime).slice(0, 10) : '';
+    const publishDate = /^\d{4}-\d{2}-\d{2}$/.test(rawPublish) ? rawPublish : 'unknown-date';
     const meta = {
       title: post?.title || t('instagramPostFallback', { id: post?.shortcode || post?.id || '' }),
       author: post?.author?.username || post?.author?.displayName || 'Instagram',
@@ -1010,8 +1029,8 @@
       index: media?.index || 1,
       quality: quality || t('highestAvailable'),
       type: post?.kind || media?.type || '',
-      year: publishDate.slice(0, 4),
-      month: publishDate.slice(0, 7),
+      year: publishDate === 'unknown-date' ? 'unknown-date' : publishDate.slice(0, 4),
+      month: publishDate === 'unknown-date' ? 'unknown-date' : publishDate.slice(0, 7),
       views: post?.views == null ? '' : post.views,
       likes: post?.likes == null ? '' : post.likes,
       comments: post?.comments == null ? '' : post.comments,
@@ -1019,12 +1038,12 @@
       publishDate,
       downloadDate: new Date().toISOString().slice(0, 10)
     };
-    // Prefer the live filename UI store, then prefs, then default (matches 1.0.0 shell-first behavior).
-    const template = shell.settings?.current?.()?.filenameTemplate
-      || prefs.filenameTemplate
+    // Prefs (SETTINGS_UPDATE) are the single source of truth; shell mirror is display-only (FIX-008).
+    const template = prefs.filenameTemplate
+      || shell.settings?.current?.()?.filenameTemplate
       || DEFAULT_PREFS.filenameTemplate;
-    let name = shell.settings?.filename?.(meta, format)
-      || DownloaderKit.settings?.filename?.(template, meta, format)
+    let name = DownloaderKit.settings?.filename?.(template, meta, format)
+      || shell.settings?.filename?.(meta, format)
       || (meta.title + '.' + format);
     return Model.postDownloadFilename(prefs, post, name, media?.index || 1, template);
   }
@@ -1070,7 +1089,9 @@
     }
     try {
       const blob = DownloaderKit.zipStore.toBlob(files);
-      if (blob.size > 20 * 1024 * 1024) {
+      // data URL expands ~4/3; background hard-rejects above 12MiB encoded chars (FIX-007).
+      const maxBlob = Math.floor((12 * 1024 * 1024 - 64) * 3 / 4);
+      if (blob.size > maxBlob) {
         setStatus(t('zipTooLarge') || 'ZIP exceeds size limit; use ordinary download.', 'warn');
         return { added: 0, failed };
       }
@@ -1080,6 +1101,10 @@
         reader.onerror = () => reject(reader.error || new Error('read failed'));
         reader.readAsDataURL(blob);
       });
+      if (dataUrl.length > 12 * 1024 * 1024) {
+        setStatus(t('zipTooLarge') || 'ZIP exceeds size limit; use ordinary download.', 'warn');
+        return { added: 0, failed };
+      }
       const filename = Model.folderPrefix(prefs, post)
         + (post.shortcode || post.id || 'instagram') + '.zip';
       const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
@@ -1614,13 +1639,19 @@
         resolved: categoryPosts().filter(creatorReady).length
       }), 'info');
     } finally {
-      if (token === creatorPrepareToken) {
-        creatorPreparing = false;
-        if (creatorScan.state === 'discovering' || creatorScan.state === 'stopping') {
-          creatorScan.state = creatorScan.stopRequested ? 'stopped' : 'idle';
+      if (token !== creatorPrepareToken) {
+        if (['discovering', 'resolving', 'stopping'].includes(creatorScan.state) && creatorScan.stopRequested) {
+          creatorScan.state = 'stopped';
+          creatorPreparing = false;
+          renderCreator();
         }
-        if (creatorKey === key) renderCreator();
+        return;
       }
+      creatorPreparing = false;
+      if (creatorScan.state === 'discovering' || creatorScan.state === 'stopping') {
+        creatorScan.state = creatorScan.stopRequested ? 'stopped' : 'idle';
+      }
+      if (creatorKey === key) renderCreator();
     }
   }
 
@@ -1640,6 +1671,7 @@
     creatorPreparing = true;
     renderCreator();
     let stopped = false;
+    let batchHaltReason = '';
     try {
       for (let offset = 0; offset < pending.length; offset += 2) {
         if (token !== creatorPrepareToken || creatorKey !== key || snapshot.kind !== 'profile' || creatorScan.stopRequested) {
@@ -1649,15 +1681,39 @@
         const batch = pending.slice(offset, offset + 2);
         setStatus(t('creatorResolveProgress', { current: offset + batch.length, total: pending.length }), 'info');
         const epoch = requestResolve(batch.map((post) => ({ pageUrl: post.pageUrl, shortcode: post.shortcode, kind: post.kind })));
-        await waitForResolve(epoch, batch.length);
-        const unresolved = batch.filter((post) => !creatorReady(target.get(post.shortcode || post.id) || post));
+        const settled = await waitForResolve(epoch, batch.length);
+        if (settled.halted === 'rate_limited' || settled.halted === 'login_required') {
+          batchHaltReason = settled.halted;
+          stopped = true;
+          batch.forEach((post) => {
+            const current = target.get(post.shortcode || post.id);
+            if (current) target.set(current.shortcode || current.id, {
+              ...current,
+              resolveFailed: true,
+              resolveErrorCode: settled.halted
+            });
+          });
+          setStatus(settled.halted === 'rate_limited' ? (t('statusRateLimited') || 'Rate limited; batch stopped') : (t('statusLoginRequired') || 'Login required; batch stopped'), 'warn');
+          break;
+        }
+        const denied = new Set(settled.deniedCodes || []);
+        const unresolved = batch.filter((post) => {
+          const id = post.shortcode || post.id;
+          if (denied.has(id)) {
+            const current = target.get(id);
+            if (current) target.set(id, { ...current, resolveFailed: true, resolveErrorCode: settled.codes?.[id] || 'access_denied' });
+            return false;
+          }
+          return !creatorReady(target.get(id) || post);
+        });
         if (token === creatorPrepareToken && !creatorScan.stopRequested) {
           await Promise.all(unresolved.map(async (post) => {
             if (creatorScan.stopRequested || token !== creatorPrepareToken) return;
             const result = await resolveCreatorDetail(post).catch(() => null);
+            if (token !== creatorPrepareToken || creatorScan.stopRequested) return;
             if (result?.post?.shortcode === post.shortcode && creatorReady(result.post)) {
               cacheResolved(result.post, target);
-            } else if (token === creatorPrepareToken) {
+            } else {
               const current = target.get(post.shortcode || post.id);
               if (current) target.set(current.shortcode || current.id, { ...current, resolveFailed: true });
             }
@@ -1671,15 +1727,22 @@
         renderCreator();
       }
     } finally {
-      if (token !== creatorPrepareToken) return;
+      if (token !== creatorPrepareToken) {
+        if (['discovering', 'resolving', 'stopping'].includes(creatorScan.state) && creatorScan.stopRequested) {
+          creatorScan.state = 'stopped';
+          creatorPreparing = false;
+          renderCreator();
+        }
+        return;
+      }
       creatorPreparing = false;
       const ready = categoryPosts().filter(creatorReady).length;
       const total = categoryPosts().length;
-      creatorScan.state = stopped || creatorScan.stopRequested
+      creatorScan.state = stopped || creatorScan.stopRequested || batchHaltReason
         ? (ready && ready < total ? 'partial' : 'stopped')
         : (ready < total ? 'partial' : 'done');
       renderCreator();
-      if (creatorKey === key) setStatus(t('creatorPrepared', { ready, total }), 'info');
+      if (creatorKey === key && !batchHaltReason) setStatus(t('creatorPrepared', { ready, total }), 'info');
     }
   }
 
@@ -1928,16 +1991,36 @@
   function waitForResolve(epoch, expectedCount) {
     return new Promise((resolve) => {
       const resolved = new Set();
+      const deniedCodes = new Set();
+      const codes = {};
       let received = 0;
-      const timer = setTimeout(done, 30000);
-      function done() { clearTimeout(timer); window.removeEventListener('message', onMessage); resolve(resolved); }
+      let halted = '';
+      const timer = setTimeout(finish, 30000);
+      function finish() {
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        resolve({ resolved, deniedCodes: [...deniedCodes], codes, halted });
+      }
       function onMessage(event) {
-        if (event.source !== window || event.origin !== location.origin || event.data?.source !== SOURCE || event.data?.epoch !== epoch) return;
-        if (event.data.type === 'RESOLVE_RESULT') {
-          received += 1;
-          if (event.data.post?.shortcode) resolved.add(event.data.post.shortcode);
-          if (received >= expectedCount) done();
+        if (event.source !== window || event.origin !== location.origin) return;
+        if (event.data?.source === CONTENT_SOURCE && event.data?.type === 'CANCEL_RESOLVE') {
+          finish();
+          return;
         }
+        if (event.data?.source !== SOURCE || event.data?.epoch !== epoch) return;
+        if (event.data.type !== 'RESOLVE_RESULT') return;
+        received += 1;
+        const code = String(event.data.errorCode || '');
+        const shortcode = event.data.post?.shortcode || '';
+        if (shortcode && event.data.ok !== false) resolved.add(shortcode);
+        if (code === 'access_denied' || code === 'login_required' || code === 'rate_limited') {
+          if (shortcode) {
+            deniedCodes.add(shortcode);
+            codes[shortcode] = code;
+          }
+          if (code === 'rate_limited' || code === 'login_required') halted = code;
+        }
+        if (halted || received >= expectedCount) finish();
       }
       window.addEventListener('message', onMessage);
     });
@@ -2133,7 +2216,7 @@
     };
     workbenchBtn.textContent = workbenchLabelText[DownloaderKit.i18n?.language?.()] || 'Open workbench';
     workbenchBtn.addEventListener('click', () => {
-      window.open(EXT.runtime.getURL('workbench/index.html'), '_blank', 'noopener');
+      send('INSTAGRAM_DL_OPEN_WORKBENCH').catch((error) => setStatus(error?.message || t('actionFailed'), 'error'));
     });
     workbenchRow.append(workbenchLabel, workbenchBtn);
     root.appendChild(workbenchRow);
@@ -2376,7 +2459,7 @@
         await savePrefs({
           folderLayout: folderSelect.value,
           creatorFolders: folderSelect.value !== 'flat',
-          carouselFolders: folderSelect.value !== 'flat'
+          carouselFolders: folderSelect.value === 'author-shortcode' || folderSelect.value === 'archive'
         });
         status.textContent = t('saved');
       } catch (err) {
@@ -2596,22 +2679,30 @@
   });
 
   async function savePrefs(patch) {
-    const result = await send('INSTAGRAM_DL_SETTINGS_UPDATE', {
+    // Never fall back to raw storageSet on ok:false — that reintroduces revision races (FIX-008).
+    const result = await DownloaderKit.runtime.sendMessage({
+      type: 'INSTAGRAM_DL_SETTINGS_UPDATE',
       patch,
       expectedRevision: prefs.revision
-    }).catch(async () => {
-      const next = { ...prefs, ...patch, revision: (Number(prefs.revision) || 0) + 1 };
-      await DownloaderKit.runtime.storageSet({ [PREFS_KEY]: next }, EXT);
-      return { ok: true, settings: next };
-    });
+    }, EXT);
     if (result?.ok === false && result.errorCode === 'revision_conflict') {
       prefs = { ...DEFAULT_PREFS, ...(result.settings || {}) };
-      const retry = await send('INSTAGRAM_DL_SETTINGS_UPDATE', { patch, expectedRevision: prefs.revision });
+      const retry = await DownloaderKit.runtime.sendMessage({
+        type: 'INSTAGRAM_DL_SETTINGS_UPDATE',
+        patch,
+        expectedRevision: prefs.revision
+      }, EXT);
+      if (retry?.ok === false) throw new Error(retry.error || t('actionFailed'));
       if (retry?.settings) prefs = { ...DEFAULT_PREFS, ...retry.settings };
+    } else if (result?.ok === false) {
+      throw new Error(result.error || t('actionFailed'));
     } else if (result?.settings) {
       prefs = { ...DEFAULT_PREFS, ...result.settings };
     } else {
-      prefs = { ...prefs, ...patch };
+      throw new Error(t('actionFailed'));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'filenameTemplate') && shell.settings?.save) {
+      shell.settings.save(prefs.filenameTemplate).catch(() => {});
     }
     syncFloatingEntry();
     updateAdVisibility();
@@ -2790,7 +2881,16 @@
     if (event.data?.source === SOURCE && event.data?.type === 'SNAPSHOT') onSnapshot(event.data.payload).catch(() => {});
     if (event.data?.source === SOURCE && event.data?.type === 'RESOLVE_RESULT') {
       if (Number.isFinite(Number(event.data.epoch)) && Number(event.data.epoch) !== resolveEpoch) return;
-      if (event.data.ok === false && !event.data.post) return;
+      if (creatorScan.stopRequested && snapshot.kind === 'profile') return;
+      if (event.data.ok === false && !event.data.post) {
+        const code = String(event.data.errorCode || '');
+        if (code === 'access_denied' || code === 'login_required' || code === 'rate_limited') {
+          setStatus(code === 'rate_limited'
+            ? (t('statusRateLimited') || 'Rate limited')
+            : (code === 'login_required' ? (t('statusLoginRequired') || 'Login required') : (t('statusAccessDenied') || 'Access denied')), 'warn');
+        }
+        return;
+      }
       const resolvedPost = event.data.post;
       if (!resolvedPost) return;
       const currentRoute = Model.routeFromUrl(location.href);

@@ -262,10 +262,46 @@ async function clearResourceCache() {
   const db = await resourceDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(['posts', 'meta'], 'readwrite');
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => resolve({ ok: true, cleared: 'all' });
     tx.onabort = () => reject(tx.error || new Error('Resource cache clear aborted'));
     tx.objectStore('posts').clear();
     tx.objectStore('meta').clear();
+  });
+}
+
+async function clearResourceCacheByScope(scopeKey) {
+  const scope = String(scopeKey || '');
+  if (!scope) return clearResourceCache();
+  const db = await resourceDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['posts', 'meta'], 'readwrite');
+    const store = tx.objectStore('posts');
+    const meta = tx.objectStore('meta');
+    let removed = 0;
+    let removedBytes = 0;
+    const cursorRequest = store.openCursor();
+    cursorRequest.onsuccess = () => {
+      const cursor = cursorRequest.result;
+      if (!cursor) {
+        const totalsRequest = meta.get('totals');
+        totalsRequest.onsuccess = () => {
+          const totals = totalsRequest.result || { count: 0, bytes: 0 };
+          totals.count = Math.max(0, Number(totals.count || 0) - removed);
+          totals.bytes = Math.max(0, Number(totals.bytes || 0) - removedBytes);
+          meta.put(totals, 'totals');
+        };
+        return;
+      }
+      const entry = cursor.value;
+      if (String(entry?.scopeKey || entry?.post?.scopeKey || '') === scope) {
+        removed += 1;
+        removedBytes += Number(entry?.bytes) || 0;
+        cursor.delete();
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = () => resolve({ ok: true, cleared: 'scope', scopeKey: scope, removed });
+    tx.onabort = () => reject(tx.error || new Error('Scoped resource cache clear aborted'));
   });
 }
 function scopedCachePost(entry, scopeKey) {
@@ -307,11 +343,18 @@ async function resourceCacheWrite(post, scopeKey) {
     const meta = tx.objectStore('meta');
     const oldRequest = store.get(post.shortcode);
     oldRequest.onsuccess = () => {
+      const existing = oldRequest.result;
+      const existingScope = String(existing?.scopeKey || existing?.post?.scopeKey || '');
+      // Do not let account B overwrite account A's shortcode row.
+      if (existing && existingScope && existingScope !== scope) {
+        resolve({ ok: false, errorCode: 'scope_conflict' });
+        return;
+      }
       const totalsRequest = meta.get('totals');
       totalsRequest.onsuccess = () => {
         const totals = totalsRequest.result || { count: 0, bytes: 0 };
-        totals.count += oldRequest.result ? 0 : 1;
-        totals.bytes += bytes - (oldRequest.result?.bytes || 0);
+        totals.count += existing ? 0 : 1;
+        totals.bytes += bytes - (existing?.bytes || 0);
         store.put({ shortcode: post.shortcode, post, bytes, savedAt: Date.now(), scopeKey: scope });
         const cursorRequest = store.index('savedAt').openCursor();
         cursorRequest.onsuccess = () => {
@@ -343,7 +386,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       ? resourceCacheRead(Array.isArray(message.codes) ? message.codes : [], message.scopeKey)
       : message.type === 'INSTAGRAM_DL_CACHE_WRITE'
         ? resourceCacheWrite(message.post, message.scopeKey)
-        : clearResourceCache();
+        : clearResourceCacheByScope(message.scopeKey);
     operation.then(respond, (error) => respond({ ok: false, error: String(error?.message || error) }));
     return true;
   }
@@ -480,7 +523,7 @@ function safeFilename(value, task) {
   const fallback = `${text(task?.author || task?.creatorId, 80) || 'instagram'}-${text(task?.postId || task?.videoId, 120) || 'download'}.${ext}`;
   const raw = text(value, 500);
   if (!raw) return fallback;
-  if (/^[\\/]/.test(raw) || /^[a-zA-Z]:/.test(raw) || raw.includes('..')) return fallback;
+  if (/^[\\/]/.test(raw) || /^[a-zA-Z]:/.test(raw) || /(^|[\\/])\.\.([\\/]|$)/.test(raw)) return fallback;
   const parts = raw.split(/[\\/]/).map((part) => sanitizePathSegment(part)).filter(Boolean);
   if (!parts.length) return fallback;
   let filePart = withExtension(parts.pop(), ext);
@@ -920,7 +963,7 @@ function classifyFailure(errorCode, invalidMedia) {
   if (/^SERVER_UNAUTHORIZED$/i.test(code)) return 'login_required';
   if (/^SERVER_(?:FORBIDDEN|CERT_PROBLEM|CROSS_ORIGIN_REDIRECT)$/i.test(code)) return 'denied';
   if (/^FILE_(?:TOO_SHORT|HASH_MISMATCH)$/i.test(code)) return 'invalid';
-  if (/^NETWORK_|^SERVER_(?:FAILED|UNREACHABLE|NO_RANGE|CONTENT_LENGTH_MISMATCH)$|^FILE_TRANSIENT_ERROR$/i.test(code)) return 'network';
+  if (/^(?:network)$|^NETWORK_|^SERVER_(?:FAILED|UNREACHABLE|NO_RANGE|CONTENT_LENGTH_MISMATCH)$|^FILE_TRANSIENT_ERROR$/i.test(code)) return 'network';
   return 'unknown';
 }
 
@@ -990,19 +1033,16 @@ function makeAttemptId() {
 
 async function findOwnedDownloadForTask(task) {
   // Never mint a fresh hash here — that can never match the in-flight download.
+  // Prefer the unique requestUrl correlation; bare CDN URL matching is ambiguous.
   const requestUrl = text(task.requestUrl, 4500);
-  let items = [];
-  if (requestUrl) {
-    items = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ url: requestUrl }]).catch(() => []) || [];
-  }
+  if (!requestUrl) return null;
+  let items = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ url: requestUrl }]).catch(() => []) || [];
   if (!items.length) {
     const recent = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{
       orderBy: ['-startTime'],
       limit: 40
     }]).catch(() => []) || [];
-    items = recent.filter((item) =>
-      sameDownloadResource(item.url, task.url) || sameDownloadResource(item.finalUrl, task.url)
-      || (requestUrl && (item.url === requestUrl || item.finalUrl === requestUrl)));
+    items = recent.filter((item) => item.url === requestUrl || item.finalUrl === requestUrl);
   }
   const owned = (items || []).filter((item) => ownedDownload(item));
   const active = owned.filter((item) => item.state === 'in_progress');
@@ -1012,7 +1052,8 @@ async function findOwnedDownloadForTask(task) {
     .filter((item) => item.state === 'complete' && !invalidCompletedMedia(task, item))
     .sort((a, b) => (b.endTime ? Date.parse(b.endTime) : 0) - (a.endTime ? Date.parse(a.endTime) : 0));
   if (recentComplete.length === 1 && task.attemptStartedAt && Date.now() - task.attemptStartedAt < 120000) {
-    return recentComplete[0];
+    const started = recentComplete[0].startTime ? Date.parse(recentComplete[0].startTime) : 0;
+    if (!started || started + 5000 >= task.attemptStartedAt) return recentComplete[0];
   }
   return null;
 }
@@ -1075,7 +1116,10 @@ async function schedule() {
           const finalFilename = safeFilename(task.filename, task);
           const requestUrl = downloadRequestUrl(task.url);
           task.requestUrl = requestUrl;
+          task.updatedAt = now();
           rememberRequestedFilename(requestUrl, finalFilename);
+          // Persist correlation before native download so MV3 wake can rebind safely (FIX-006).
+          await save({ tasks: state.tasks });
           try {
             task.downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
               url: requestUrl, filename: finalFilename, saveAs: task.saveAs === true, conflictAction: 'uniquify'
@@ -1536,9 +1580,20 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       return { ok: true, settings: merged, revision: merged.revision };
     }
     if (type === 'INSTAGRAM_DL_SAVE_FILE') {
-      const dataUrl = text(message.dataUrl, 12 * 1024 * 1024);
+      const SAVE_FILE_MAX = 12 * 1024 * 1024;
+      const rawDataUrl = String(message.dataUrl || '');
+      if (rawDataUrl.length > SAVE_FILE_MAX) {
+        return { ok: false, errorCode: 'payload_too_large', error: await t('zipTooLarge') };
+      }
+      const dataUrl = text(rawDataUrl, SAVE_FILE_MAX);
+      if (dataUrl.length !== rawDataUrl.trim().length) {
+        return { ok: false, errorCode: 'payload_truncated', error: await t('zipTooLarge') };
+      }
       const filename = safeFilename(message.filename || 'instagram.zip', { type: 'image', format: 'zip', author: 'instagram', postId: 'zip' });
-      if (!/^data:/i.test(dataUrl)) throw new Error(await t('invalidAction'));
+      if (!/^data:application\/(?:zip|octet-stream|x-zip-compressed);base64,/i.test(dataUrl)
+        && !/^data:application\/zip;base64,/i.test(dataUrl)) {
+        return { ok: false, errorCode: 'invalid_payload', error: await t('invalidAction') };
+      }
       const downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
         url: dataUrl,
         filename,
@@ -1546,6 +1601,20 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         saveAs: message.saveAs === true
       }]);
       return { ok: true, downloadId, filename };
+    }
+    if (type === 'INSTAGRAM_DL_OPEN_WORKBENCH') {
+      const url = EXT.runtime.getURL('workbench/index.html');
+      if (!EXT.tabs?.create) throw new Error(await t('cannotOpenDownloads'));
+      const existing = await DownloaderKit.runtime.invoke(EXT.tabs.query, EXT.tabs, [{ url }]).catch(() => []) || [];
+      if (existing[0]?.id != null) {
+        await DownloaderKit.runtime.invoke(EXT.tabs.update, EXT.tabs, [existing[0].id, { active: true }]);
+        if (existing[0].windowId != null && EXT.windows?.update) {
+          await DownloaderKit.runtime.invoke(EXT.windows.update, EXT.windows, [existing[0].windowId, { focused: true }]).catch(() => {});
+        }
+        return { ok: true, reused: true, tabId: existing[0].id };
+      }
+      const tab = await DownloaderKit.runtime.invoke(EXT.tabs.create, EXT.tabs, [{ url }]);
+      return { ok: true, reused: false, tabId: tab?.id };
     }
     if (type === 'INSTAGRAM_DL_HISTORY_EXPORT') {
       const format = message.format === 'csv' ? 'csv' : 'json';

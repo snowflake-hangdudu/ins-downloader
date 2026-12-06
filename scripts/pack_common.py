@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIRS = {
-    "_locales", "assets", "content", "docs", "icons", "lib", "popup", "shared", "social", "rules"
+    "_locales", "assets", "content", "docs", "icons", "lib", "popup", "shared", "social", "rules", "workbench"
 }
 RUNTIME_ROOT_FILES = {"background.js"}
 EXCLUDE_PARTS = {"test", "tests", "store", "scripts", "node_modules", ".git", "_metadata", "previews", "acceptance"}
