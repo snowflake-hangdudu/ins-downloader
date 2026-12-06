@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const listeners = { message: [], startup: [], installed: [], storage: [], downloadsChanged: [] };
+const listeners = { message: [], startup: [], installed: [], storage: [], downloadsChanged: [], determiningFilename: [] };
 const stored = {};
 const nativeItems = new Map();
 const nativeOptions = [];
@@ -70,6 +70,7 @@ const api = {
   },
   downloads: {
     onChanged: event('downloadsChanged'),
+    onDeterminingFilename: event('determiningFilename'),
     async download(options) {
       if (failNextDownload) {
         failNextDownload = false;
@@ -113,8 +114,78 @@ const api = {
   }
 };
 
+const idbStores = new Map();
+function mockStore(name) {
+  if (!idbStores.has(name)) idbStores.set(name, new Map());
+  const data = idbStores.get(name);
+  return {
+    clear() { data.clear(); return {}; },
+    get(key) {
+      const request = { result: data.get(key) };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+    put(value) {
+      data.set(value.id || value.shortcode || JSON.stringify(value), value);
+      const request = {};
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+    index() {
+      return {
+        openCursor() {
+          const entries = [...data.values()];
+          let i = 0;
+          const request = {};
+          const step = () => {
+            if (i >= entries.length) {
+              request.result = null;
+            } else {
+              const value = entries[i++];
+              request.result = {
+                value,
+                delete() { data.delete(value.id || value.shortcode); },
+                continue() { queueMicrotask(step); }
+              };
+            }
+            request.onsuccess?.();
+          };
+          queueMicrotask(step);
+          return request;
+        }
+      };
+    }
+  };
+}
 const context = vm.createContext({
-  chrome: api, browser: undefined, URL, Promise, Date, Math, Set, Map, Object, Array, String, Number, Error, console, setTimeout, clearTimeout,
+  indexedDB: {
+    open() {
+      const request = {
+        result: {
+          createObjectStore(name) { mockStore(name); return { createIndex() {} }; },
+          transaction(names) {
+            const list = Array.isArray(names) ? names : [names];
+            const tx = {
+              objectStore(name) { return mockStore(name); },
+              oncomplete: null,
+              onerror: null,
+              onabort: null
+            };
+            queueMicrotask(() => tx.oncomplete?.());
+            return tx;
+          }
+        }
+      };
+      queueMicrotask(() => {
+        request.onupgradeneeded?.();
+        request.onsuccess?.();
+      });
+      return request;
+    }
+  },
+  IDBKeyRange: { only(value) { return value; } },
+  TextEncoder,
+  chrome: api, browser: undefined, crypto: globalThis.crypto, URL, Promise, Date, Math, Set, Map, Object, Array, String, Number, Error, console, setTimeout, clearTimeout,
   importScripts(...files) {
     files.forEach((file) => {
       vm.runInContext(readFileSync(path.join(root, file), 'utf8'), context, { filename: file });
@@ -173,8 +244,16 @@ await storageLocal.set({ 'instagram-dl-settings-v1': { maxConcurrentDownloads: 1
 
 const firstGate = {};
 deferNextDownload = firstGate;
-await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1001', 'task-1001')] });
+const postPath = 'Coffee time/Coffee time - 01.mp4';
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1001', 'task-1001', { filename: postPath })] });
 await waitFor(() => nativeOptions.length === 1 && typeof firstGate.resolve === 'function', 'first download start');
+assert.equal(nativeOptions[0].filename, postPath, 'relative folder paths are preserved for V1.2 layouts');
+const suggested = await new Promise(resolve => listeners.determiningFilename[0](nativeItems.get(1), resolve));
+assert.equal(suggested.filename, postPath, 'suggest keeps relative folder filename');
+assert.equal(suggested.conflictAction, 'uniquify');
+assert.ok(!String(stored['instagram-dl-tasks-v1'][0].filename || '').includes('..'));
+const unrelated = await new Promise(resolve => listeners.determiningFilename[0]({ ...nativeItems.get(1), byExtensionId: 'another-extension' }, resolve));
+assert.equal(unrelated, undefined, 'do not rename downloads owned by another extension');
 const secondAdd = send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1002', 'task-1002')] });
 await new Promise((resolve) => setTimeout(resolve, 20));
 assert.equal(stored['instagram-dl-tasks-v1'].some((item) => item.postId === '1002'), false, 'serial queue waits');
@@ -216,7 +295,7 @@ await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [backupTask] });
 await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1005')?.status === 'downloading', 'backup primary');
 const failedId = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1005').downloadId;
 nativeItems.get(failedId).state = 'interrupted';
-nativeItems.get(failedId).error = 'SERVER_FORBIDDEN';
+nativeItems.get(failedId).error = 'SERVER_BAD_CONTENT';
 listeners.downloadsChanged.forEach((listener) => listener({ id: failedId, state: { current: 'interrupted' } }));
 await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1005')?.url.includes('backup-1005'), 'backup used');
 const backupNow = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1005');
@@ -224,6 +303,57 @@ nativeItems.get(backupNow.downloadId).state = 'complete';
 nativeItems.get(backupNow.downloadId).bytesReceived = 100;
 listeners.downloadsChanged.forEach((listener) => listener({ id: backupNow.downloadId, state: { current: 'complete' } }));
 await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1005')?.status === 'completed', 'backup complete');
+
+const storageTask = {
+  ...task('1010', 'task-1010'),
+  backupUrls: ['https://scontent.cdninstagram.com/v/backup-1010.mp4']
+};
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [storageTask] });
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1010')?.status === 'downloading', 'storage start');
+const storageId = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1010').downloadId;
+Object.assign(nativeItems.get(storageId), { state: 'interrupted', error: 'FILE_NO_SPACE' });
+listeners.downloadsChanged.forEach((listener) => listener({ id: storageId, state: { current: 'interrupted' } }));
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1010')?.status === 'failed', 'storage failed');
+const storageNow = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1010');
+assert.equal(storageNow.url.includes('backup-1010'), false, 'storage errors do not consume backup URLs');
+assert.match(storageNow.error, /磁盘|disk|failStorage/i);
+
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [{
+  ...task('1011', 'task-1011'),
+  backupUrls: ['https://scontent.cdninstagram.com/v/backup-1011.mp4']
+}] });
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1011')?.status === 'downloading', 'cancel start');
+const cancelId = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1011').downloadId;
+Object.assign(nativeItems.get(cancelId), { state: 'interrupted', error: 'USER_CANCELED' });
+listeners.downloadsChanged.forEach((listener) => listener({ id: cancelId, state: { current: 'interrupted' } }));
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1011')?.status === 'cancelled', 'user cancel');
+const cancelled = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1011');
+assert.equal(cancelled.url.includes('backup-1011'), false, 'user cancel does not retry backups');
+
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1012', 'task-1012')] });
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1012')?.status === 'downloading', 'network start');
+for (let round = 1; round <= 3; round++) {
+  const current = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1012');
+  const failedDownloadId = current.downloadId;
+  Object.assign(nativeItems.get(failedDownloadId), { state: 'interrupted', error: 'NETWORK_FAILED' });
+  listeners.downloadsChanged.forEach((listener) => listener({ id: failedDownloadId, state: { current: 'interrupted' } }));
+  if (round < 3) {
+    await waitFor(() => {
+      const row = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1012');
+      return row?.status === 'downloading' && Number.isInteger(row.downloadId) && row.downloadId !== failedDownloadId;
+    }, 'network retry ' + round);
+  }
+}
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1012')?.status === 'failed', 'network retries exhausted');
+assert.match(stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1012').error, /网络|Network|failNetwork/i);
+
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1013', 'task-1013')] });
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1013')?.status === 'downloading', 'denied start');
+const deniedId = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1013').downloadId;
+Object.assign(nativeItems.get(deniedId), { state: 'interrupted', error: 'SERVER_FORBIDDEN' });
+listeners.downloadsChanged.forEach((listener) => listener({ id: deniedId, state: { current: 'interrupted' } }));
+await waitFor(() => stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1013')?.status === 'failed', 'denied failed');
+assert.match(stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1013').error, /拒绝|denied|failDenied/i);
 
 await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1009', 'task-1009')] });
 await waitFor(() => Number.isInteger(stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-1009')?.downloadId), 'html start');
@@ -253,7 +383,7 @@ await waitFor(() => stored['instagram-dl-tasks-v1'].filter((item) => item.postId
 for (const item of stored['instagram-dl-tasks-v1'].filter((row) => row.postId === 'PART')) {
   const fail = item.index === 2;
   Object.assign(nativeItems.get(item.downloadId), fail
-    ? { state: 'interrupted', error: 'NETWORK_FAILED' }
+    ? { state: 'interrupted', error: 'FILE_NO_SPACE' }
     : { state: 'complete', bytesReceived: 5000, totalBytes: 5000 });
   listeners.downloadsChanged.forEach((listener) => listener({ id: item.downloadId, state: { current: fail ? 'interrupted' : 'complete' } }));
 }
@@ -270,4 +400,30 @@ assert.equal(redownload.added, 1, 'an explicitly requested redownload is queued'
 await send({ type: 'INSTAGRAM_DL_DATA_CLEAR', scope: 'all' });
 assert.equal(stored['instagram-dl-tasks-v1'], undefined);
 
-console.log('instagram queue serialization, media-item dedupe, carousel order, backup, HTML reject and partial retry passed');
+console.log('instagram queue serialization, media-item dedupe, carousel order, classified failures, HTML reject and partial retry passed');
+
+// Exercise the same refresh function used by manual and bulk retry.
+const originalResolver = context.resolvePostInTab;
+context.resolvePostInTab = async () => ({ post: { shortcode: 'abc123', media: [1, 2, 3].map(index => ({
+  id: String(index), index, type: 'image',
+  imageCandidates: [{ url: 'https://scontent.cdninstagram.com/fresh-' + index + '.jpg' }]
+})) } });
+const refresh = {
+  shortcode: 'abc123', pageUrl: 'https://www.instagram.com/p/abc123/',
+  mediaId: '3', index: 3, type: 'image', filename: 'original-03.jpg'
+};
+assert.equal(await context.refreshTaskResource({ ...refresh, mediaId: '2' }), false);
+assert.equal(await context.refreshTaskResource({ ...refresh, shortcode: 'other' }), false);
+const storyRefresh = {
+  shortcode: '', pageUrl: 'https://www.instagram.com/stories/name/123/',
+  mediaId: '3', index: 3, type: 'image', filename: 'story-03.jpg'
+};
+assert.equal(await context.refreshTaskResource(storyRefresh), true, 'story pages can refresh matching media');
+assert.equal(await context.refreshTaskResource(refresh), true);
+assert.match(refresh.primaryUrl, /fresh-3\.jpg$/);
+assert.equal(refresh.filename, 'original-03.jpg');
+context.resolvePostInTab = originalResolver;
+const offlineTask = {};
+await context.applyDownloadFailure(offlineTask, { errorCode: 'NETWORK_DISCONNECTED' });
+assert.equal(offlineTask.status, 'failed');
+

@@ -9,25 +9,29 @@
   function createController(options) {
     const opts = options || {};
     const runtime = opts.runtime || globalThis.DownloaderKit?.runtime;
-    const remote = opts.remote || globalThis.DownloaderKit?.remote;
-    if (!runtime || !remote) throw new Error('DownloaderKit.runtime / remote is required');
+    const localConfig = opts.localConfig || globalThis.DownloaderKit?.localConfig;
+    if (!runtime || !localConfig) throw new Error('DownloaderKit.runtime / localConfig is required');
     const storageKey = opts.storageKey || 'downloadKitStoreRating';
     const getRating = typeof opts.getRating === 'function' ? opts.getRating : () => ({});
     const getVersion = typeof opts.getVersion === 'function' ? opts.getVersion : () => runtime.getVersion();
     const onVisible = typeof opts.onVisible === 'function' ? opts.onVisible : () => {};
+    let pending = Promise.resolve();
+    function serialize(action) {
+      const next = pending.then(action);
+      pending = next.catch(() => {});
+      return next;
+    }
 
     function store() {
       return runtime.detectStore();
     }
 
     function url() {
-      return remote.pickRatingUrl(getRating(), store());
+      return localConfig.pickRatingUrl(getRating(), store());
     }
 
     function storeKey() {
-      const rating = getRating() || {};
-      const key = store();
-      return remote.httpsUrl(rating[key]) ? key : 'edge';
+      return store();
     }
 
     function storeLabel() {
@@ -35,7 +39,7 @@
     }
 
     function enabled() {
-      return remote.ratingEnabled(getRating(), getVersion(), store());
+      return localConfig.ratingEnabled(getRating(), getVersion(), store());
     }
 
     function minSuccess() {
@@ -54,7 +58,11 @@
       await runtime.storageSet({ [storageKey]: { ...prev, ...patch } });
     }
 
-    async function noteSuccess() {
+    function noteSuccess() {
+      return serialize(recordSuccess);
+    }
+
+    async function recordSuccess() {
       if (!enabled()) {
         onVisible(false, storeLabel());
         return false;
@@ -78,9 +86,11 @@
         if (href) globalThis.open(href, '_blank', 'noopener,noreferrer');
         return;
       }
-      if (action === 'never') await saveState({ neverAsk: true });
-      else await saveState({ dismissedUntilNextSuccess: true });
-      onVisible(false, storeLabel());
+      return serialize(async () => {
+        if (action === 'never') await saveState({ neverAsk: true });
+        else await saveState({ dismissedUntilNextSuccess: true });
+        onVisible(false, storeLabel());
+      });
     }
 
     function hide() {

@@ -8,16 +8,23 @@
   const SOURCE = 'instagram-downloader-page-agent';
   const CONTENT_SOURCE = 'instagram-downloader-content';
   const DEFAULT_PREFS = {
+    panelLayout: 'auto',
     imageQuality: 'highest',
     videoQuality: 'highest',
     maxConcurrentDownloads: 1,
     filenameTemplate: '{title} - {author}',
+    directoryTemplate: '',
+    folderLayout: 'flat',
     skipDownloaded: true,
     recordHistory: true,
     showFloatingButton: true,
+    downloadLocation: 'default',
     hideAds: true,
     creatorFolders: false,
-    carouselFolders: false
+    carouselFolders: false,
+    saveMetadata: false,
+    zipPackaging: false,
+    validateMedia: false
   };
   if (document.getElementById('instagram-dl-root')) return;
 
@@ -33,14 +40,76 @@
   let creatorPreparing = false;
   let creatorPrepareToken = 0;
   const creatorCategories = new Map();
-  const creatorCategory = () => creatorKey + (/\/reels\/?$/.test(location.pathname) ? ":reels" : ":posts");
+  let creatorScan = { id: '', state: 'idle', stopRequested: false };
+  let creatorFilter = { type: 'all', download: 'all', resolve: 'all', query: '' };
+  let creatorSearchTimer = 0;
+  let creatorCompletedCache = { at: 0, keys: new Set() };
+  let creatorEnqueueLock = false;
+  const creatorCategory = () => {
+    const route = Model.routeFromUrl(location.href);
+    let category = 'posts';
+    if (route.kind === 'profile') {
+      if (route.category === 'reels') category = 'reels';
+      else if (route.category === 'saved') category = 'saved';
+      else if (route.category === 'tagged') category = 'tagged';
+    } else if (route.kind === 'highlight') category = 'highlights';
+    return creatorKey + ':' + category;
+  };
+  const creatorScopeKey = () => activeScopeKey || ('creator:' + (creatorKey || 'unknown'));
+  function makeScanId() {
+    return 'scan-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+  }
+  function stopCreatorSession() {
+    creatorScan.stopRequested = true;
+    if (['discovering', 'resolving'].includes(creatorScan.state)) creatorScan.state = 'stopping';
+    creatorPrepareToken += 1;
+    creatorPreparing = false;
+    window.postMessage({ source: CONTENT_SOURCE, type: 'CANCEL_RESOLVE' }, location.origin);
+  }
   function categoryPosts() {
     const ids = creatorCategories.get(creatorCategory()) || new Set();
     return [...creatorPosts.values()].filter((post) => ids.has(post.shortcode || post.id));
   }
   const RESOURCE_CACHE_KEY = 'instagram-dl-resources-v3';
+  // Short-lived signed media addresses only. Long-lived post metadata stays in IndexedDB (background).
   const RESOURCE_TTL = 6 * 60 * 60 * 1000;
   const resourceCache = new Map();
+  let activeScopeKey = '';
+  function currentScopeKey() {
+    try {
+      const match = document.cookie.match(/(?:^|;\s*)ds_user_id=([^;]+)/);
+      const id = match ? decodeURIComponent(match[1]).trim() : '';
+      return id && /^[0-9]{1,32}$/.test(id) ? ('ig:' + id) : '';
+    } catch (_) {
+      return '';
+    }
+  }
+  function cacheEntryUsable(post) {
+    if (!post?.shortcode) return false;
+    if (Date.now() - (post.resolvedAt || 0) >= RESOURCE_TTL) return false;
+    const scope = String(post.scopeKey || '');
+    // Without a reliable account scope, do not reuse persisted media addresses.
+    if (!activeScopeKey || !scope || scope !== activeScopeKey) return false;
+    return true;
+  }
+  function invalidateScopedCaches(reason) {
+    resourceCache.clear();
+    viewedPost = null;
+    viewedPostArticle = null;
+    viewedPostLoading = false;
+    viewedPostToken += 1;
+    selectedMedia = new Set();
+    mediaSelectionPost = '';
+    window.postMessage({ source: CONTENT_SOURCE, type: 'CANCEL_RESOLVE' }, location.origin);
+    send('INSTAGRAM_DL_CACHE_CLEAR_SCOPE', { reason: reason || 'scope-changed' }).catch(() => {});
+  }
+  function syncViewerScope() {
+    const next = currentScopeKey();
+    if (activeScopeKey && next && activeScopeKey !== next) invalidateScopedCaches('account-switched');
+    else if (activeScopeKey && !next) invalidateScopedCaches('logged-out');
+    activeScopeKey = next;
+    return activeScopeKey;
+  }
   let viewedPost = null;
   let viewedPostToken = 0;
   let viewedPostLoading = false;
@@ -59,29 +128,33 @@
   }
   function cacheResolved(post, target = creatorPosts) {
     if (!post?.shortcode || !creatorReady(post)) return;
+    syncViewerScope();
+    if (!activeScopeKey) return;
     const previous = resourceCache.get(post.shortcode);
-    if (previous && Date.now() - previous.resolvedAt < RESOURCE_TTL &&
-        JSON.stringify(previous.media) === JSON.stringify(post.media) && previous.title === post.title && JSON.stringify(previous.authors || []) === JSON.stringify(post.authors || [])) {
+    if (previous && cacheEntryUsable(previous) &&
+        JSON.stringify(previous.media) === JSON.stringify(post.media) && previous.title === post.title && previous.views === post.views && previous.likes === post.likes && previous.comments === post.comments && JSON.stringify(previous.authors || []) === JSON.stringify(post.authors || [])) {
       mergeCreatorPosts([previous], target);
       return;
     }
-    const entry = { ...post, cacheVersion: 3, resolvedAt: Date.now() };
+    const entry = { ...post, cacheVersion: 4, scopeKey: activeScopeKey, resolvedAt: Date.now() };
     resourceCache.delete(post.shortcode);
     resourceCache.set(post.shortcode, entry);
     while (resourceCache.size > 300) resourceCache.delete(resourceCache.keys().next().value);
     mergeCreatorPosts([entry], target);
-    send('INSTAGRAM_DL_CACHE_WRITE', { post: entry }).catch(() => {});
+    send('INSTAGRAM_DL_CACHE_WRITE', { post: entry, scopeKey: activeScopeKey }).catch(() => {});
   }
   const resourceCacheReady = DownloaderKit.runtime.storageGet([RESOURCE_CACHE_KEY], EXT).then((data) => {
+    syncViewerScope();
     (Array.isArray(data[RESOURCE_CACHE_KEY]) ? data[RESOURCE_CACHE_KEY] : []).slice(-100).forEach((post) => {
-      if (post?.shortcode && Date.now() - post.resolvedAt < RESOURCE_TTL) resourceCache.set(post.shortcode, post);
+      if (cacheEntryUsable(post)) resourceCache.set(post.shortcode, post);
     });
   }).catch(() => {});
   async function readResourceCache(codes) {
     let timer;
     try {
+      syncViewerScope();
       return await Promise.race([
-        send('INSTAGRAM_DL_CACHE_READ', { codes }).catch(() => null),
+        send('INSTAGRAM_DL_CACHE_READ', { codes, scopeKey: activeScopeKey }).catch(() => null),
         new Promise((resolve) => { timer = setTimeout(() => resolve(null), 2000); })
       ]);
     } finally { clearTimeout(timer); }
@@ -90,6 +163,7 @@
     const codes = posts.map((post) => post.shortcode).filter(Boolean);
     const result = await readResourceCache(codes);
     for (const post of result?.posts || []) {
+      if (!cacheEntryUsable(post)) continue;
       resourceCache.set(post.shortcode, post);
       while (resourceCache.size > 300) resourceCache.delete(resourceCache.keys().next().value);
     }
@@ -109,7 +183,23 @@
     }
     const unique = authors.filter((author, index) => author?.username &&
       authors.findIndex((other) => other?.username?.toLowerCase() === author.username.toLowerCase()) === index);
-    return { ...post, authors: unique };
+    let views = post.views;
+    if (views == null) {
+      // Only use explicit view/play labels; likes and comments are different metrics.
+      const pattern = /(?:views?|plays?|просмотр(?:ов|а)?|просмотров|閲覧|再生|조회|visualizaciones|vistas|vues|visualizações|aufrufe|次观看|次播放|浏览|播放)/i;
+      for (const element of article.querySelectorAll('[aria-label], [title]')) {
+        const label = element.getAttribute('aria-label') || element.getAttribute('title') || '';
+        if (!pattern.test(label)) continue;
+        const match = label.match(/(\d[\d\s, .]*)\s*([kmb万億亿천만]?)/i);
+        if (!match) continue;
+        const suffix = match[2].toLowerCase();
+        const factor = ({ k: 1e3, m: 1e6, b: 1e9, '万': 1e4, '亿': 1e8, '億': 1e8, '천': 1e3, '만': 1e4 })[suffix] || 1;
+        const raw = match[1].trim().replace(/[\s ]/g, '');
+        const count = factor === 1 ? Number(raw.replace(/[,.]/g, '')) : Number(raw.replace(',', '.')) * factor;
+        if (Number.isSafeInteger(count) && count >= 0) { views = count; break; }
+      }
+    }
+    return { ...post, authors: unique, views };
   }
   async function openFeedPost(article, url) {
     const token = ++viewedPostToken;
@@ -124,7 +214,8 @@
     const caption = image?.alt || article.querySelector('h1')?.textContent || [...article.querySelectorAll('span')].map((item) => item.textContent.trim()).find((value) => value.length > 35 && value.length < 1000) || '';
     const videoUrl = Model.httpsUrl(video?.currentSrc || video?.src || '');
     const posterUrl = Model.httpsUrl(video?.poster || '') || imageFromNode(image);
-    viewedPost = resourceCache.get(shortcode) || {
+    const cachedPost = resourceCache.get(shortcode);
+    viewedPost = cacheEntryUsable(cachedPost) ? cachedPost : {
       shortcode, id: shortcode, pageUrl: url, title: caption || t('instagramPostFallback', { id: shortcode }),
       author: { username }, kind: video || /\/reels?\//.test(url) ? 'reel' : 'image',
       media: [{ id: shortcode + '-1', index: 1, type: video ? 'video' : 'image',
@@ -139,14 +230,18 @@
     mediaSelectionPost = '';
     shell.open?.();
     renderView();
-    if (viewedPostLoading) {
+    await shell.settings?.ready;
+    if (token !== viewedPostToken) return;
+    const needsViews = /\{views\}/.test(shell.settings?.current?.()?.filenameTemplate || '') && viewedPost.views == null;
+    if (viewedPostLoading || needsViews) {
+      const needsResource = viewedPostLoading;
       try {
         const post = viewedPost;
-        const epoch = requestResolve([{ shortcode, pageUrl: url, kind: post.kind }]);
+        const epoch = requestResolve([{ shortcode, pageUrl: url, kind: post.kind, requireViews: needsViews }]);
         await waitForResolve(epoch, 1);
         if (token !== viewedPostToken) return;
         const cached = resourceCache.get(shortcode);
-        const result = creatorReady(cached || {}) ? { post: cached } : await resolveCreatorDetail(post).catch(() => null);
+        const result = creatorReady(cached || {}) && (!needsViews || cached.views != null) ? { post: cached } : (needsResource ? await resolveCreatorDetail(post).catch(() => null) : null);
         if (result?.post) {
           const resolved = mergeFeedAuthors(result.post, article);
           cacheResolved(resolved);
@@ -167,8 +262,12 @@
 
   function syncFloatingEntry() {
     const toggle = document.getElementById('instagram-dl-toggle');
-    if (toggle) toggle.style.display = prefs.showFloatingButton !== false && isDetailRoute() ? '' : 'none';
-    if (!isDetailRoute() && !viewedPost) shell.hide?.();
+    if (toggle) {
+      toggle.style.display = prefs.showFloatingButton !== false ? '' : 'none';
+      const label = t(toggle.getAttribute('aria-expanded') === 'true' ? 'close' : 'openPanel');
+      toggle.setAttribute('aria-label', label);
+      toggle.title = label;
+    }
   }
 
   function feedMediaBox(article) {
@@ -183,6 +282,7 @@
     })[0];
   }
   function positionFeedEntry(article, entry) {
+    if (entry.dataset.positioned === 'true') return;
     const box = feedMediaBox(article);
     if (!box) { entry.style.visibility = 'hidden'; return; }
     const host = article.getBoundingClientRect();
@@ -190,31 +290,66 @@
     entry.style.top = (box.bottom - host.top - article.clientTop - 48) + 'px';
     const width = entry.getBoundingClientRect().width || 82;
     entry.style.left = (Math.max(12, Math.min(box.right + 12, innerWidth - width - 12)) - host.left - article.clientLeft) + 'px';
+    entry.dataset.positioned = 'true';
   }
+  let feedPanelAnchor = null;
   function positionFeedPanel() {
     const panel = document.getElementById('instagram-dl-menu');
     if (!panel) return;
+    const compact = prefs.panelLayout === 'compact' ||
+      (prefs.panelLayout !== 'standard' && (innerHeight < 720 || innerWidth < 560));
+    const preferredWidth = compact ? 350 : 408;
+    const preferredHeight = compact ? 480 : 620;
+    panel.dataset.layout = compact ? 'compact' : 'standard';
     const entry = viewedPostArticle?.querySelector(':scope > .ig-dl-post-entry');
-    if (!viewedPost || !entry?.isConnected) {
-      panel.style.removeProperty('left');
-      panel.style.removeProperty('top');
-      panel.style.removeProperty('right');
-      panel.style.removeProperty('bottom');
-      panel.style.removeProperty('max-height');
-      panel.style.removeProperty('position');
+    if (!viewedPost) {
+      // Anchor to the fixed-size wrapper; the button scales on hover/drag.
+      const box = document.getElementById('instagram-dl-panel')?.getBoundingClientRect();
+      if (!box) return;
+      const margin = 12;
+      const width = Math.min(preferredWidth, innerWidth - margin * 2);
+      const above = Math.max(0, box.top - margin * 2);
+      const below = Math.max(0, innerHeight - box.bottom - margin * 2);
+      const openBelow = above < preferredHeight && below > above;
+      const space = openBelow ? below : above;
+      const height = Math.max(1, Math.min(preferredHeight, space >= 360 ? space : innerHeight - margin * 2));
+      const top = openBelow ? box.bottom + margin : box.top - margin - height;
+      panel.style.position = 'fixed';
+      panel.style.width = width + 'px';
+      panel.style.height = height + 'px';
+      panel.style.maxHeight = height + 'px';
+      panel.style.left = Math.max(margin, Math.min(box.right - width, innerWidth - width - margin)) + 'px';
+      panel.style.top = Math.max(margin, Math.min(top, innerHeight - height - margin)) + 'px';
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      return;
+    }
+    const margin = 12;
+    const width = Math.max(1, Math.min(preferredWidth, innerWidth - margin * 2));
+    const height = Math.max(1, Math.min(preferredHeight, innerHeight - margin * 2));
+    const postKey = viewedPost.shortcode || viewedPost.id;
+    if (!entry?.isConnected) {
+      // A recycled article must not transfer its panel to the global entry.
+      shell.panel?.hide?.();
       return;
     }
     const box = entry.getBoundingClientRect();
-    const width = panel.getBoundingClientRect().width || 408;
-    const anchorTop = Math.max(184, Math.min(box.top, innerHeight - 12));
-    const availableHeight = Math.max(160, anchorTop - 22);
+    feedPanelAnchor = { postKey, left: box.right, top: box.top - height - 10 };
+    const visibleHeight = Math.max(0, Math.min(innerHeight, feedPanelAnchor.top + height) - Math.max(0, feedPanelAnchor.top));
+    if (visibleHeight < height / 2) {
+      shell.panel?.hide?.();
+      return;
+    }
     panel.style.position = 'fixed';
-    panel.style.maxHeight = availableHeight + 'px';
-    panel.style.left = Math.max(12, Math.min(box.right, innerWidth - width - 12)) + 'px';
-    panel.style.top = 'auto';
+    panel.style.width = width + 'px';
+    panel.style.height = height + 'px';
+    panel.style.maxHeight = height + 'px';
+    panel.style.left = Math.max(margin, Math.min(feedPanelAnchor.left, innerWidth - width - margin)) + 'px';
+    panel.style.top = Math.max(margin, Math.min(feedPanelAnchor.top, innerHeight - height - margin)) + 'px';
     panel.style.right = 'auto';
-    panel.style.bottom = (innerHeight - anchorTop + 10) + 'px';
+    panel.style.bottom = 'auto';
   }
+
   let feedPositionFrame = 0;
   function scheduleFeedPosition() {
     if (feedPositionFrame) return;
@@ -230,7 +365,7 @@
     if (entry) positionFeedEntry(article, entry);
   }, true);
   window.addEventListener('resize', () => {
-    document.querySelectorAll('article > .ig-dl-post-entry').forEach((entry) => positionFeedEntry(entry.parentElement, entry));
+    document.querySelectorAll('article > .ig-dl-post-entry').forEach((entry) => { delete entry.dataset.positioned; positionFeedEntry(entry.parentElement, entry); });
     scheduleFeedPosition();
   }, { passive: true });
   function readCollaboratorDialog() {
@@ -255,6 +390,15 @@
     document.querySelectorAll('.ig-dl-hidden-ad').forEach((element) => element.classList.remove('ig-dl-hidden-ad'));
     window.postMessage({ source: CONTENT_SOURCE, type: 'AD_SETTINGS', hideAds: prefs.hideAds === true }, location.origin);
   }
+  function applyFeedEntryTheme(entry) {
+    const root = document.getElementById('instagram-dl-root');
+    if (!root || !entry) return;
+    const theme = getComputedStyle(root);
+    for (const [name, source] of [['--ig-entry-border', '--brand'], ['--ig-entry-surface', '--surface'], ['--ig-entry-text', '--text-primary'], ['--ig-entry-hover', '--surface-hover']]) {
+      entry.style.setProperty(name, theme.getPropertyValue(source).trim());
+    }
+  }
+
   function addFeedEntries() {
     readCollaboratorDialog();
     updateAdVisibility();
@@ -263,8 +407,16 @@
       if (article.closest('#instagram-dl-root') || article.classList.contains('ig-dl-hidden-ad')) return;
       const existing = article.querySelector(':scope > .ig-dl-post-entry');
       if (existing) {
+        const label = t('feedPostEntry');
+        if (existing.getAttribute('aria-label') !== label) {
+          existing.setAttribute('aria-label', label);
+          const textNode = [...existing.childNodes].find((child) => child.nodeType === Node.TEXT_NODE);
+          if (textNode) textNode.nodeValue = label;
+          else existing.appendChild(document.createTextNode(label));
+          delete existing.dataset.positioned;
+        }
         const currentLink = [...article.querySelectorAll('a[href]')].find((link) => link !== existing && /\/(?:p|reels?)\//.test(link.getAttribute('href') || ''));
-        if (currentLink) existing.href = currentLink.href;
+        if (currentLink && existing.href !== currentLink.href) { existing.href = currentLink.href; delete existing.dataset.positioned; }
         positionFeedEntry(article, existing);
         return;
       }
@@ -274,6 +426,7 @@
       if (url.hostname !== location.hostname || !Model.shortcodeOf(url.href)) return;
       const entry = document.createElement('a');
       entry.className = 'ig-dl-post-entry';
+      applyFeedEntryTheme(entry);
       entry.href = url.href;
       const label = t('feedPostEntry');
       entry.setAttribute('aria-label', label);
@@ -324,14 +477,12 @@
     themeKey: 'instagram-dl-theme-v1',
     settingsKey: 'instagram-dl-filename-v1',
     showDebug: false,
-    configUrl: 'http://124.222.62.190:8081/api/config/ins',
-    messageType: 'INSTAGRAM_DL_FETCH_JSON',
-    cacheKey: 'instagram-dl-remote-v1',
     ratingKey: 'instagram-dl-rating-v1',
     footer: {
       variant: 'actions',
       showHelpLinks: false,
       showSettings: true,
+      showRelated: true,
       showNotice: false,
       showDiagnostics: false,
       faqUrl: 'https://snowflake-hangdudu.github.io/ins-downloader/faq.html',
@@ -340,6 +491,7 @@
       subject: 'Instagram Downloader feedback'
     },
     onFillSettings: fillSettingsSheet,
+    onFillRelated: fillRelatedSheet,
     onFeedback: copyFeedbackEmail,
     defaults: {
       notice: {
@@ -355,7 +507,7 @@
         title: 'Custom plugin work',
         body: 'Custom browser extension development.\nEmail: hangdudu0@agent.qq.com'
       },
-      rating: { enabled: false, url: '', edge: '', chrome: '', firefox: '', minSuccess: 3 }
+      rating: { enabled: true, url: '', edge: 'https://microsoftedge.microsoft.com/addons/detail/gohmnhlhakdkfbdmodfaebkgdndeagji', chrome: 'https://chromewebstore.google.com/detail/instagram-downloader-phot/fogoahiibefpalhnjhffjofibckcckpd', firefox: '', minSuccess: 3 }
     },
     messages: {
       openPanel: 'INSTAGRAM_DL_OPEN_PANEL',
@@ -374,6 +526,19 @@
       retry: (id) => controlTask(id, 'retry')
     }
   });
+
+  const themeRoot = document.getElementById('instagram-dl-root');
+  if (themeRoot) {
+    let themeFrame = 0;
+    new MutationObserver(() => {
+      if (themeFrame) return;
+      themeFrame = requestAnimationFrame(() => {
+        themeFrame = 0;
+        document.querySelectorAll('article > .ig-dl-post-entry').forEach(applyFeedEntryTheme);
+      });
+    }).observe(themeRoot, { attributes: true, attributeFilter: ['style', 'data-theme'] });
+    shell.theme?.ready?.then(() => document.querySelectorAll('article > .ig-dl-post-entry').forEach(applyFeedEntryTheme)).catch(() => {});
+  }
 
   const ui = document.createElement('div');
   ui.className = 'ig-dl';
@@ -405,9 +570,17 @@
   let jobWatchTimer = 0;
   let shownJobIds = new Set();
   const completionWatchIds = new Set();
+  const completedNoticeIds = new Set();
+  const failedNoticeIds = new Set();
   jobPanelEl?.querySelectorAll('[data-bulk]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      bulkTask(btn.dataset.bulk).then(() => refreshJobPanel()).catch((error) => setStatus(error.message, 'error'));
+      if (btn.dataset.busy === '1') return;
+      btn.dataset.busy = '1';
+      btn.disabled = true;
+      bulkTask(btn.dataset.bulk).then(() => refreshJobPanel()).catch((error) => setStatus(error.message, 'error')).finally(() => {
+        delete btn.dataset.busy;
+        btn.disabled = false;
+      });
     });
   });
   tabsEl.querySelectorAll('[data-mode]').forEach((button) => {
@@ -457,7 +630,17 @@
   function button(parent, label, className, onClick) {
     const result = node(parent, 'button', className || 'ig-mini-button', label);
     result.type = 'button';
-    if (onClick) result.addEventListener('click', onClick);
+    if (onClick) result.addEventListener('click', (event) => {
+      if (result.dataset.busy === '1') return;
+      const pending = onClick(event);
+      if (!pending || typeof pending.then !== 'function') return;
+      result.dataset.busy = '1';
+      result.disabled = true;
+      Promise.resolve(pending).catch((error) => setStatus(error?.message || t('actionFailed'), 'error')).finally(() => {
+        delete result.dataset.busy;
+        result.disabled = false;
+      });
+    });
     return result;
   }
   function send(type, extra) {
@@ -484,7 +667,8 @@
       appStatus.appendChild(document.createTextNode(t('saved')));
       button(appStatus, t('viewDownloads'), 'ig-status-action', () => send('INSTAGRAM_DL_OPEN_DOWNLOADS').catch(() => {}));
     } else appStatus.appendChild(document.createTextNode(String(message)));
-    setStatus.timer = setTimeout(() => { appStatus.hidden = true; }, 5000);
+    // Successful saves remain accessible in browser downloads; keep errors actionable.
+    if (kind === 'info' || kind === 'success') setStatus.timer = setTimeout(() => { appStatus.hidden = true; }, 5000);
   }
   function getTasks() {
     return send('INSTAGRAM_DL_QUEUE_LIST').then((result) => Array.isArray(result.tasks) ? result.tasks : []);
@@ -496,7 +680,7 @@
     return send('INSTAGRAM_DL_QUEUE_CONTROL', { id, action });
   }
   function bulkTask(action) {
-    return send('INSTAGRAM_DL_QUEUE_BULK', { action });
+    return send('INSTAGRAM_DL_QUEUE_BULK', { action, queue: currentQueue() });
   }
   function taskStatusLabel(task) {
     return ({
@@ -535,9 +719,11 @@
       ? 100
       : (total > 0 ? Math.min(100, Math.round(received * 100 / total)) : Math.max(0, Math.min(100, Number(task.progress) || 0)));
     const known = task.status === 'completed' || total > 0 || pct > 0;
-    const subText = total > 0
+    const transferText = total > 0
       ? formatBytes(received) + ' / ' + formatBytes(total)
       : (received ? formatBytes(received) : '');
+    const failureText = task.status === 'failed' ? String(task.error || t('statusFailed')) : '';
+    const subText = [transferText, failureText].filter(Boolean).join(' · ');
     const quality = task.quality || (task.mediaType === 'video' ? t('pageTypeVideo') : t('pageTypeImage'));
     return { received, total, pct, known, subText, quality };
   }
@@ -547,12 +733,15 @@
     if (actions.dataset.status === task.status) return;
     actions.dataset.status = task.status;
     actions.replaceChildren();
-    actions.classList.toggle('hidden', task.status === 'completed');
-    if (task.status === 'completed') return;
+    actions.classList.toggle('hidden', false);
+    if (task.status === 'completed') {
+      button(actions, t('viewDownloads'), 'ig-dl-action-btn', () => send('INSTAGRAM_DL_OPEN_DOWNLOADS'));
+      return;
+    }
     taskActions(task).forEach(([action, label]) => {
-      if (!['pause', 'resume', 'cancel'].includes(action)) return;
+      if (!['pause', 'resume', 'cancel', 'retry'].includes(action)) return;
       const actionBtn = button(actions, label, 'ig-dl-action-btn', () => {
-        controlTask(task.id, action).then(() => refreshJobPanel()).catch((error) => setStatus(error.message, 'error'));
+        return controlTask(task.id, action).then(() => refreshJobPanel());
       });
       if (action === 'cancel') actionBtn.classList.add('danger');
     });
@@ -613,24 +802,48 @@
     }
     bindJobActions(row, task);
   }
+  let jobRefreshEpoch = 0;
   async function refreshJobPanel() {
     if (!jobPanelEl || !jobListEl) return;
-    const listed = await getTasks().catch(() => []);
+    const epoch = ++jobRefreshEpoch;
+    const listed = await getTasks().catch(() => null);
+    if (epoch !== jobRefreshEpoch || !listed) return;
     const scope = currentQueue();
     const active = (Array.isArray(listed) ? listed : []).filter((task) => ['resolving', 'waiting', 'downloading', 'paused'].includes(task.status) && taskQueue(task) === scope);
-    const justFinished = (Array.isArray(listed) ? listed : []).filter((task) =>
-      task.status === 'completed' && (completionWatchIds.has(task.id) || (shownJobIds.has(task.id) && taskQueue(task) === scope)));
+    const listedIds = new Set((Array.isArray(listed) ? listed : []).map((task) => task.id));
+    [completionWatchIds, completedNoticeIds, failedNoticeIds].forEach((ids) => {
+      [...ids].forEach((id) => { if (!listedIds.has(id)) ids.delete(id); });
+    });
+    active.forEach((task) => {
+      // A retried task may fail again; its next terminal transition needs fresh feedback.
+      completedNoticeIds.delete(task.id);
+      failedNoticeIds.delete(task.id);
+    });
+    const scoped = (Array.isArray(listed) ? listed : []).filter((task) => taskQueue(task) === scope);
+    const terminal = scoped.filter((task) =>
+      ['completed', 'failed', 'cancelled'].includes(task.status)
+      && (completionWatchIds.has(task.id) || shownJobIds.has(task.id)))
+      .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0)).slice(0, 20);
+    terminal.forEach((task) => completionWatchIds.add(task.id));
+    const justFinished = terminal.filter((task) => task.status === 'completed' && !completedNoticeIds.has(task.id));
     if (justFinished.length) {
       setStatus(t('saved'), 'success');
-      shell.noteSuccess?.();
+      shell.noteSuccess?.().catch(() => {});
+      justFinished.forEach((task) => completedNoticeIds.add(task.id));
     }
-    (Array.isArray(listed) ? listed : []).filter((task) => ['completed', 'failed', 'cancelled'].includes(task.status))
-      .forEach((task) => completionWatchIds.delete(task.id));
+    const justFailed = terminal.find((task) => task.status === 'failed' && !failedNoticeIds.has(task.id));
+    if (justFailed) {
+      setStatus(justFailed.error || t('statusFailed'), 'error');
+      failedNoticeIds.add(justFailed.id);
+    }
     const current = active.find((task) => task.status === 'downloading')
       || active.find((task) => task.status === 'resolving')
       || active.find((task) => task.status === 'waiting')
       || active[0];
-    const tasks = current ? [current] : [];
+    // The inline panel is a single live progress slot, not task history.
+    // Keep one actionable failure only when no pending task needs the slot.
+    const visible = current || terminal.find((task) => task.status === 'failed');
+    const tasks = visible ? [visible] : [];
     const shouldShow = tasks.length > 0;
     jobPanelEl.classList.toggle('hidden', !shouldShow);
     ui.classList.toggle('is-queue', shouldShow);
@@ -644,7 +857,7 @@
     }
     const more = jobPanelEl.querySelector('.ig-dl-job-more');
     if (more) {
-      const extra = Math.max(0, active.length - tasks.length);
+      const extra = Math.max(0, active.length - (current ? 1 : 0));
       more.classList.toggle('hidden', extra < 1);
       more.textContent = extra ? t('queueMore', { count: active.length }) : '';
     }
@@ -656,7 +869,7 @@
       pauseAllBtn.dataset.bulk = runnable ? 'pause-all' : 'resume-all';
       pauseAllBtn.textContent = runnable ? t('pauseAll') : t('resumeAll');
     }
-    shownJobIds = new Set(active.map((task) => task.id));
+    shownJobIds = new Set([...active, ...terminal].map((task) => task.id));
     clearTimeout(jobWatchTimer);
     if (active.length) jobWatchTimer = setTimeout(() => { refreshJobPanel().catch(() => {}); }, 900);
     const keep = new Set(tasks.map((task) => task.id));
@@ -678,10 +891,58 @@
     if (media.posterUrl && !candidates.some((item) => item.url === media.posterUrl)) {
       candidates.unshift({ url: media.posterUrl, width: media.width || 0, height: media.height || 0, source: 'poster' });
     }
-    return { ...media, type: 'image', id: String(media.id || 'media') + '-cover', imageCandidates: candidates, videoCandidates: [] };
+    return {
+      ...media,
+      type: 'image',
+      originalMediaId: media.id || '',
+      id: String(media.id || 'media') + '-cover',
+      imageCandidates: candidates,
+      videoCandidates: [],
+      isCover: true
+    };
   }
+  function postMatchesRoute(post, route) {
+    if (!post || !route) return false;
+    if (route.kind === 'post' || route.kind === 'reel') {
+      return Boolean(route.shortcode) && post.shortcode === route.shortcode;
+    }
+    if (route.kind === 'story') {
+      if (route.username && post.author?.username
+        && route.username.toLowerCase() !== String(post.author.username).toLowerCase()) return false;
+      if (route.storyId) return Model.storyIdentityMatch(post, route.storyId);
+      return Boolean(post.media?.length || post.id);
+    }
+    if (route.kind === 'highlight') {
+      if (route.highlightId && post.highlightId && String(post.highlightId) !== String(route.highlightId)) return false;
+      if (route.storyId || route.highlightId) {
+        return Model.storyIdentityMatch(post, route.storyId || route.highlightId) || Boolean(post.media?.length);
+      }
+      return Boolean(post.media?.length || post.id);
+    }
+    if (route.kind === 'explore') return Boolean(post.shortcode || post.media?.length);
+    if (route.kind === 'feed') return Boolean(post.shortcode || post.media?.length);
+    if (route.kind === 'profile') return Boolean(post.shortcode);
+    return false;
+  }
+
   function currentPost() {
-    return viewedPost || snapshot.post || null;
+    const route = Model.routeFromUrl(location.href);
+    if (route.kind === 'unsupported') return null;
+    let post = null;
+    if (route.kind === 'profile') post = viewedPost || null;
+    else if (route.kind === 'feed' || route.kind === 'explore') post = viewedPost || snapshot.post || null;
+    else if (route.kind === 'story' || route.kind === 'highlight') post = snapshot.post || null;
+    else if (viewedPost?.shortcode && route.shortcode && viewedPost.shortcode === route.shortcode) post = viewedPost;
+    else post = snapshot.post || null;
+    if (!postMatchesRoute(post, route)) return null;
+    if (!post?.media?.length) return post;
+    // Normalize legacy cached duplicates as well as newly recognized media.
+    const media = new Map();
+    for (const item of post.media) {
+      const key = item.type + ':' + item.index;
+      media.set(key, Model.mergeMediaCandidates(media.get(key), item));
+    }
+    return media.size === post.media.length ? post : { ...post, media: [...media.values()] };
   }
   function pageType(post) {
     if (snapshot.kind === 'story' || post?.kind === 'story') return 'story';
@@ -712,23 +973,37 @@
     const match = url.match(/\.(jpe?g|png|webp|heic)(?:$|\?)/i);
     return match ? match[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg';
   }
+  let filenameSave = Promise.resolve();
+
   async function taskFilename(post, media, resource) {
     await shell.settings?.ready;
+    await filenameSave.catch(() => {});
     const format = mediaExt(media, resource);
-    const quality = resource?.width && resource?.height ? (resource.width + 'x' + resource.height) : t('highestAvailable');
+    const quality = resource?.width && resource?.height ? (resource.width + 'x' + resource.height) : '';
+    const publishDate = post?.publishTime ? String(post.publishTime).slice(0, 10) : 'unknown-date';
     const meta = {
       title: post?.title || t('instagramPostFallback', { id: post?.shortcode || post?.id || '' }),
       author: post?.author?.username || post?.author?.displayName || 'Instagram',
       id: post?.shortcode || post?.id || '',
+      shortcode: post?.shortcode || '',
+      mediaId: media?.originalMediaId || media?.id || '',
       index: media?.index || 1,
-      quality,
-      date: (post?.publishTime || new Date().toISOString()).slice(0, 10)
+      quality: quality || t('highestAvailable'),
+      type: post?.kind || media?.type || '',
+      year: publishDate.slice(0, 4),
+      month: publishDate.slice(0, 7),
+      views: post?.views == null ? '' : post.views,
+      likes: post?.likes == null ? '' : post.likes,
+      comments: post?.comments == null ? '' : post.comments,
+      date: publishDate,
+      publishDate,
+      downloadDate: new Date().toISOString().slice(0, 10)
     };
-    const template = shell.settings?.current?.()?.filenameTemplate || prefs.filenameTemplate;
-    let name = shell.settings?.filename(meta, format) || (meta.title + '.' + format);
-    name = Model.withAutoIndex(name, media?.index || 1, post?.media?.length || 1, template);
-    const prefix = Model.folderPrefix(prefs, post);
-    return prefix + name;
+    const template = prefs.filenameTemplate || shell.settings?.current?.()?.filenameTemplate || DEFAULT_PREFS.filenameTemplate;
+    let name = DownloaderKit.settings?.filename?.(template, meta, format)
+      || shell.settings?.filename?.(meta, format)
+      || (meta.title + '.' + format);
+    return Model.postDownloadFilename(prefs, post, name, media?.index || 1, template);
   }
   function downloadKey(post, media) {
     return Model.downloadKey(post?.id || post?.shortcode, media);
@@ -737,8 +1012,70 @@
     const history = await getHistory().catch(() => []);
     return new Set(history.filter((item) => item.status === 'completed').map((item) => item.downloadKey || Model.downloadKey(item.postId, item)));
   }
+  async function enqueueAsZip(post, items) {
+    if (!DownloaderKit.zipStore?.toBlob) return null;
+    if (items.length > 100) {
+      setStatus(t('zipTooMany') || 'ZIP supports at most 100 files; split the selection.', 'warn');
+      return { added: 0 };
+    }
+    setStatus(t('zipBuilding') || 'Building ZIP…', 'info');
+    const files = [];
+    let failed = 0;
+    for (const media of items) {
+      const resource = pickResource(media);
+      if (!resource?.url) { failed += 1; continue; }
+      try {
+        const response = await fetch(resource.url, { credentials: 'include', cache: 'no-store' });
+        if (!response.ok) { failed += 1; continue; }
+        const buffer = await response.arrayBuffer();
+        if (buffer.byteLength > 200 * 1024 * 1024) {
+          setStatus(t('zipTooLarge') || 'ZIP exceeds size limit; use ordinary download.', 'warn');
+          return { added: 0 };
+        }
+        const name = await taskFilename(post, media, resource);
+        files.push({ name: name.replace(/^.*\//, ''), data: buffer });
+      } catch (_) {
+        failed += 1;
+      }
+    }
+    if (!files.length) {
+      setStatus(t('noResource'), 'warn');
+      return { added: 0 };
+    }
+    if (failed && !confirm((t('zipPartialConfirm') || 'Some items failed. Pack successful files only?'))) {
+      return { added: 0, failed };
+    }
+    try {
+      const blob = DownloaderKit.zipStore.toBlob(files);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = (post.shortcode || post.id || 'instagram') + '.zip';
+      a.rel = 'noopener';
+      document.documentElement.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setStatus((t('zipReady') || 'ZIP ready') + ' · ' + files.length, 'info');
+      return { added: 1, failed };
+    } catch (error) {
+      setStatus(error?.message || t('zipFailed') || 'ZIP failed', 'warn');
+      return { added: 0, failed };
+    }
+  }
+
   async function enqueueMedia(post, items, options) {
     const opts = options || {};
+    if ((opts.queue || 'current') === 'current') {
+      const route = Model.routeFromUrl(location.href);
+      if ((route.kind === 'post' || route.kind === 'reel' || route.kind === 'story' || route.kind === 'highlight') && !postMatchesRoute(post, route)) {
+        setStatus(t('noResource'), 'warn');
+        return { added: 0 };
+      }
+    }
+    if (prefs.zipPackaging === true && items.length > 1 && opts.zip !== false) {
+      return enqueueAsZip(post, items);
+    }
     const tasks = [];
     for (const media of items) {
       const resource = pickResource(media);
@@ -766,17 +1103,32 @@
         coverUrl: media.posterUrl || '',
         width: resource.width || media.width || 0,
         height: resource.height || media.height || 0,
+        caption: post.caption || post.title || '',
+        backupMeta: (resource.backupUrls || []).map((url, i) => ({
+          url,
+          width: resource.backupWidths?.[i] || 0,
+          height: resource.backupHeights?.[i] || 0
+        })),
         downloadKey: key,
+        scopeKey: opts.scopeKey || (opts.queue === 'creator' ? creatorScopeKey() : (activeScopeKey || 'legacy')),
+        batchId: opts.batchId || '',
+        clientRequestId: opts.clientRequestId || '',
         queue: opts.queue || 'current',
         recordHistory: prefs.recordHistory,
-        forceDuplicate: true
+        saveAs: prefs.downloadLocation === 'ask',
+        validateMedia: prefs.validateMedia === true && media.type === 'video',
+        forceDuplicate: opts.forceDuplicate === true || opts.queue !== 'creator' || prefs.skipDownloaded === false
       });
     }
     if (!tasks.length) {
       setStatus(t('noResource'), 'warn');
       return { added: 0 };
     }
-    const result = await send('INSTAGRAM_DL_QUEUE_ADD', { tasks });
+    const result = await send('INSTAGRAM_DL_QUEUE_ADD', {
+      tasks,
+      batchId: opts.batchId || '',
+      clientRequestId: opts.clientRequestId || ''
+    });
     const notes = [];
     if (result.added) notes.push(t('addedTasks', { count: result.added }));
     if (result.duplicateCount) notes.push(t('alreadyQueued'));
@@ -825,21 +1177,67 @@
     return previewUrls(media)[0] || Model.httpsUrl(post?.author?.avatar || '');
   }
 
+  function originalPostUrl(post) {
+    const stored = Model.httpsUrl(post?.pageUrl || '');
+    if (stored) {
+      try {
+        const url = new URL(stored);
+        if (!url.username && !url.password && !url.port && /^(?:www\.)?instagram\.com$/i.test(url.hostname)
+          && /^\/(?:p|reels?|stories)\//.test(url.pathname)) return url.href;
+      } catch (_) {}
+    }
+    const current = Model.routeFromUrl(location.href);
+    const shortcode = post?.shortcode || current.shortcode || '';
+    if (!/^[a-zA-Z0-9_-]+$/.test(shortcode)) return '';
+    return 'https://www.instagram.com/' + (post?.kind === 'reel' || current.kind === 'reel' ? 'reel' : 'p') + '/' + shortcode + '/';
+  }
+
+  async function retryPostRecognition(post) {
+    if (viewedPost && viewedPostArticle) return openFeedPost(viewedPostArticle, originalPostUrl(post) || location.href);
+    const current = Model.routeFromUrl(location.href);
+    const pageUrl = originalPostUrl(post) || location.href;
+    const shortcode = post?.shortcode || current.shortcode || '';
+    const epoch = requestResolve([{ pageUrl, shortcode, kind: post?.kind || current.kind }]);
+    setStatus(t('recognitionRetrying'), 'info');
+    await waitForResolve(epoch, 1);
+    window.postMessage({ source: CONTENT_SOURCE, type: 'GET_SNAPSHOT' }, location.origin);
+  }
+
+  function openOriginalPost(post) {
+    const url = originalPostUrl(post);
+    if (url && url !== location.href) location.assign(url);
+    else window.postMessage({ source: CONTENT_SOURCE, type: 'GET_SNAPSHOT' }, location.origin);
+  }
+
+  function addRecoveryActions(parent, post, disabled) {
+    const actions = node(parent, 'div', 'ig-recovery-actions');
+    const retry = button(actions, t('rescan'), 'ig-mini-button', () => retryPostRecognition(post));
+    retry.disabled = Boolean(disabled);
+    const originalUrl = originalPostUrl(post);
+    if (originalUrl && originalUrl !== location.href) {
+      button(actions, t('openOriginalPost'), 'ig-mini-button', () => openOriginalPost(post));
+    }
+  }
+
   function renderCurrent() {
     currentBody.replaceChildren();
+    currentBody.classList.remove('has-selection-actions');
     const post = currentPost();
-    if (snapshot.kind === 'unsupported') {
-      node(currentBody, 'p', 'ig-empty-inline', t('unsupportedPage'));
-      return;
-    }
     if (snapshot.kind === 'profile' && !viewedPost) {
       node(currentBody, 'p', 'ig-empty-inline', t('creatorPageDetail'));
       button(currentBody, t('profileBatch'), 'ig-dl-btn', () => { activeMode = 'creator'; syncTabs(); renderView(); });
       return;
     }
     if (!post?.media?.length) {
-      node(currentBody, 'p', 'ig-dl-video-title', t('waitPost'));
+      const path = location.pathname;
+      const key = path === '/' ? 'pageHome' : path.startsWith('/direct') ? 'pageMessages'
+        : path.startsWith('/accounts') ? 'pageSettings' : path.includes('/search') ? 'pageSearch'
+        : path.startsWith('/explore') ? 'pageExplore' : path === '/reels/' || path === '/reels' ? 'pageReels'
+        : snapshot.kind === 'profile' ? 'creator' : ['post', 'reel', 'story'].includes(snapshot.kind) ? 'pageType' + ({ post: 'Image', reel: 'Reel', story: 'Story' }[snapshot.kind]) : 'pageOther';
+      node(currentBody, 'p', 'ig-dl-video-title', t('currentPage') + ' ' + t(key));
+      node(currentBody, 'p', 'ig-empty-inline', t('noCurrentPost'));
       node(currentBody, 'p', 'ig-muted', t('waitPostDetail'));
+      if (['post', 'reel', 'story'].includes(snapshot.kind)) addRecoveryActions(currentBody, post, viewedPostLoading);
       return;
     }
     const selectionPost = post.shortcode || post.id || post.pageUrl;
@@ -847,6 +1245,8 @@
       mediaSelectionPost = selectionPost;
       selectedMedia = new Set(post.media.map((item) => downloadKey(post, item)));
     }
+    const carousel = post.media.length > 1;
+    if (carousel) currentBody.classList.add('has-selection-actions');
     const card = node(currentBody, 'div', 'ig-dl-video-card');
     const coverCol = node(card, 'div', 'ig-dl-cover-column');
     const wrap = node(coverCol, 'div', 'ig-dl-cover-wrap');
@@ -877,12 +1277,8 @@
       const resource = pickResource(media);
       if (!resource?.url) {
         node(currentBody, 'p', 'ig-resource-unavailable', t(viewedPostLoading ? 'feedResolving' : 'noResource'));
-        const retry = button(currentBody, t('rescan'), 'ig-mini-button', () => {
-          if (viewedPost && viewedPostArticle) { openFeedPost(viewedPostArticle, post.pageUrl).catch((error) => setStatus(error.message, 'error')); return; }
-          requestResolve([{ pageUrl: post.pageUrl || location.href, shortcode: post.shortcode, kind: post.kind }]);
-          setStatus(t('waitPost'), 'info');
-        });
-        retry.disabled = viewedPostLoading;
+        node(currentBody, 'p', 'ig-recovery-hint', t('resourceRecoveryHint'));
+        addRecoveryActions(currentBody, post, viewedPostLoading);
       } else {
         const previewName = node(currentBody, 'p', 'ig-dl-filename-preview', t('filenameLoading'));
         taskFilename(post, media, resource).then((name) => { previewName.textContent = t('saveAs') + name; }).catch(() => {});
@@ -890,19 +1286,22 @@
         else button(currentBody, t('downloadImage'), 'ig-dl-btn ig-dl-start', () => enqueueMedia(post, [media]));
       }
     } else {
-      const tools = node(currentBody, 'div', 'ig-list-toolbar');
-      button(tools, t('selectAllShort'), 'ig-mini-button', () => { selectedMedia = new Set(post.media.map((item) => downloadKey(post, item))); renderCurrent(); });
-      button(tools, t('selectImages'), 'ig-mini-button', () => { selectedMedia = new Set(post.media.filter((item) => item.type === 'image').map((item) => downloadKey(post, item))); renderCurrent(); });
-      button(tools, t('selectVideos'), 'ig-mini-button', () => { selectedMedia = new Set(post.media.filter((item) => item.type === 'video').map((item) => downloadKey(post, item))); renderCurrent(); });
-      button(tools, t('selectNewShort'), 'ig-mini-button', async () => {
-        const selectionToken = viewedPostToken;
-        const done = await completedKeys();
-        if (viewedPostToken !== selectionToken || currentPost()?.shortcode !== post.shortcode) return;
-        selectedMedia = new Set(post.media.filter((item) => !done.has(downloadKey(post, item))).map((item) => downloadKey(post, item)));
+      const tools = node(currentBody, 'div', 'ig-list-toolbar ig-carousel-toolbar');
+      const allSelected = () => post.media.every(item => selectedMedia.has(downloadKey(post, item)));
+      const toggleSelection = button(tools, t(allSelected() ? 'clearShort' : 'selectAllShort'), 'ig-mini-button', () => {
+        selectedMedia = new Set(allSelected() ? [] : post.media.map(item => downloadKey(post, item)));
         renderCurrent();
       });
-      button(tools, t('clearShort'), 'ig-mini-button', () => { selectedMedia = new Set(); renderCurrent(); });
-      if (!creatorReady(post)) node(currentBody, 'p', 'ig-resource-unavailable', t(viewedPostLoading ? 'feedResolving' : 'incompleteCarousel'));
+      const clearSelection = button(tools, t('clearSelection'), 'ig-mini-button ig-clear-selection', () => {
+        selectedMedia.clear();
+        renderCurrent();
+      });
+      clearSelection.disabled = selectedMedia.size === 0;
+      if (!post.media.some((media) => pickResource(media)?.url)) {
+        node(currentBody, 'p', 'ig-resource-unavailable', t(viewedPostLoading ? 'feedResolving' : 'noResource'));
+        node(currentBody, 'p', 'ig-recovery-hint', t('resourceRecoveryHint'));
+        addRecoveryActions(currentBody, post, viewedPostLoading);
+      }
       const grid = node(currentBody, 'div', 'ig-media-grid');
       post.media.forEach((media) => {
         const key = downloadKey(post, media);
@@ -914,16 +1313,19 @@
           if (check.checked) selectedMedia.add(key);
           else selectedMedia.delete(key);
           bar.textContent = t('selectedOf', { selected: selectedMedia.size, total: post.media.length });
+          toggleSelection.textContent = t(allSelected() ? 'clearShort' : 'selectAllShort');
+          clearSelection.disabled = selectedMedia.size === 0;
           download.disabled = selectedMedia.size === 0;
         });
         const thumb = node(row, 'img', 'ig-media-thumb');
         setMediaPreview(thumb, media, () => node(row, 'span', 'ig-media-thumb ig-dl-cover-ph')); 
         node(row, 'span', 'ig-media-meta', (media.index + ' / ' + post.media.length) + ' · ' + (media.type === 'video' ? t('pageTypeVideo') : t('pageTypeImage')) + (media.width ? ' · ' + media.width + 'x' + media.height : ''));
       });
-      const bar = node(currentBody, 'div', 'ig-dl-filename-preview', t('selectedOf', { selected: selectedMedia.size, total: post.media.length }));
-      const download = button(currentBody, t('downloadSelected'), 'ig-dl-btn ig-dl-start', () => {
+      const actions = node(currentBody, 'div', 'ig-dl-selection-actions');
+      const bar = node(actions, 'div', 'ig-dl-filename-preview ig-dl-selection-count', t('selectedOf', { selected: selectedMedia.size, total: post.media.length }));
+      const download = button(actions, t('downloadSelected'), 'ig-dl-btn ig-dl-start', () => {
         const items = post.media.filter((item) => selectedMedia.has(downloadKey(post, item)));
-        enqueueMedia(post, items);
+        return enqueueMedia(post, items);
       });
       download.disabled = selectedMedia.size === 0;
     }
@@ -955,10 +1357,11 @@
         return {
           ...existing,
           ...item,
+          originalMediaId: item.originalMediaId || existing.originalMediaId,
           type: hasResource ? item.type : (existing.type || item.type),
           posterUrl: item.posterUrl || existing.posterUrl || '',
-          imageCandidates: item.imageCandidates?.length ? item.imageCandidates : (existing.imageCandidates || []),
-          videoCandidates: item.videoCandidates?.length ? item.videoCandidates : (existing.videoCandidates || [])
+          imageCandidates: Model.sortImageCandidates([...(item.imageCandidates || []), ...(existing.imageCandidates || [])]),
+          videoCandidates: Model.sortVideoCandidates([...(item.videoCandidates || []), ...(existing.videoCandidates || [])])
         };
       });
       previousMedia.forEach((item) => {
@@ -969,6 +1372,9 @@
       target.set(key, {
         ...previous,
         ...post,
+        views: post.views ?? previous?.views,
+        likes: post.likes ?? previous?.likes,
+        comments: post.comments ?? previous?.comments,
         id: post.id === key && previous?.id ? previous.id : post.id,
         kind: incomingMedia.some((item) => item.imageCandidates?.length || item.videoCandidates?.length)
           ? post.kind : (previous?.kind || post.kind),
@@ -1062,51 +1468,193 @@
     mergeCreatorPosts(posts);
   }
 
-  function visibleCreatorPosts() {
-    return categoryPosts().slice(0, creatorVisibleLimit);
-  }
-
   function creatorReady(post) {
     return !post.isPartial && (!post.resolvedAt || Date.now() - post.resolvedAt < RESOURCE_TTL) && Boolean(post.media?.length) && (!post.expectedMediaCount || post.media.length >= post.expectedMediaCount) && post.media.every((item) => Boolean(pickResource(item)?.url));
   }
 
-  async function refreshCreatorPosts() {
-    if (snapshot.kind !== 'profile' || creatorPreparing) return;
-    await resourceCacheReady;
-    scanDomCreatorPosts();
-    await loadResourceCache(visibleCreatorPosts());
+  function creatorResolveState(post) {
+    if (creatorReady(post)) return 'ready';
+    if (post?.resolveFailed) return 'failed';
+    return 'pending';
+  }
+
+  async function creatorCompletedKeySet(force) {
+    if (!force && Date.now() - creatorCompletedCache.at < 5000) return creatorCompletedCache.keys;
+    const historyKeys = await completedKeys().catch(() => new Set());
+    const mediaKeys = [];
+    for (const post of categoryPosts()) {
+      for (const media of post.media || []) mediaKeys.push(downloadKey(post, media));
+    }
+    const indexed = await send('INSTAGRAM_DL_INDEX_HAS', {
+      scopeKey: creatorScopeKey(),
+      keys: mediaKeys
+    }).catch(() => ({ keys: [] }));
+    const keys = new Set([...(historyKeys || []), ...((indexed && indexed.keys) || [])]);
+    creatorCompletedCache = { at: Date.now(), keys };
+    return keys;
+  }
+
+  function creatorDownloadState(post, doneKeys) {
+    const media = Array.isArray(post?.media) ? post.media : [];
+    if (!media.length || post.isPartial || !post.expectedMediaCount) {
+      if (!media.length) return 'unknown';
+    }
+    const keys = media.map((item) => downloadKey(post, item));
+    const completed = keys.filter((key) => doneKeys.has(key)).length;
+    if (!completed) return 'new';
+    if (completed >= keys.length && (!post.expectedMediaCount || keys.length >= post.expectedMediaCount)) return 'done';
+    return 'partial';
+  }
+
+  function filteredCreatorPosts(doneKeys) {
+    const query = String(creatorFilter.query || '').trim().toLowerCase();
+    return categoryPosts().filter((post) => {
+      if (creatorFilter.type === 'image' && !(pageType(post) === 'image')) return false;
+      if (creatorFilter.type === 'video' && !(pageType(post) === 'video')) return false;
+      if (creatorFilter.type === 'carousel' && !(pageType(post) === 'carousel')) return false;
+      if (creatorFilter.type === 'reel' && !(pageType(post) === 'reel')) return false;
+      const resolveState = creatorResolveState(post);
+      if (creatorFilter.resolve === 'pending' && resolveState !== 'pending') return false;
+      if (creatorFilter.resolve === 'ready' && resolveState !== 'ready') return false;
+      if (creatorFilter.resolve === 'failed' && resolveState !== 'failed') return false;
+      if (doneKeys) {
+        const downloadState = creatorDownloadState(post, doneKeys);
+        if (creatorFilter.download === 'new' && downloadState !== 'new' && downloadState !== 'unknown') return false;
+        if (creatorFilter.download === 'partial' && downloadState !== 'partial') return false;
+        if (creatorFilter.download === 'done' && downloadState !== 'done') return false;
+      }
+      if (query) {
+        const hay = [post.title, post.shortcode, post.author?.username, post.caption].join(' ').toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+  }
+
+  function visibleCreatorPosts(doneKeys) {
+    return filteredCreatorPosts(doneKeys).slice(0, creatorVisibleLimit);
+  }
+
+  async function scrollCreatorFeed(token, beforeCount) {
+    const main = document.querySelector('main') || document.scrollingElement || document.documentElement;
+    if (!main) return;
+    const deadline = Date.now() + 12000;
+    let stable = 0;
+    while (Date.now() < deadline && token === creatorPrepareToken && !creatorScan.stopRequested) {
+      const top = main.scrollHeight;
+      main.scrollTo?.(0, top);
+      window.scrollTo?.(0, document.documentElement.scrollHeight);
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      scanDomCreatorPosts();
+      const nowCount = categoryPosts().length;
+      if (nowCount > beforeCount + 40) break;
+      if (nowCount <= beforeCount) stable += 1;
+      else {
+        beforeCount = nowCount;
+        stable = 0;
+      }
+      if (stable >= 4) break;
+      renderCreator();
+    }
+  }
+
+  async function discoverCreatorPosts(options = {}) {
+    if (snapshot.kind !== 'profile') return;
+    if (['discovering', 'resolving', 'stopping'].includes(creatorScan.state) && !options.force) return;
     const key = creatorKey;
     const target = creatorPosts;
     const token = ++creatorPrepareToken;
-    const pending = visibleCreatorPosts().filter((post) => !creatorReady(post));
+    creatorScan = { id: makeScanId(), state: 'discovering', stopRequested: false };
     creatorPreparing = true;
     renderCreator();
     try {
+      await resourceCacheReady;
+      if (token !== creatorPrepareToken || creatorPosts !== target || snapshot.kind !== 'profile') return;
+      const before = categoryPosts().length;
+      scanDomCreatorPosts();
+      if (!creatorScan.stopRequested && options.scroll !== false) await scrollCreatorFeed(token, before);
+      if (token !== creatorPrepareToken) return;
+      await loadResourceCache(categoryPosts().slice(0, Math.max(creatorVisibleLimit, 60)));
+      if (token !== creatorPrepareToken || creatorPosts !== target) return;
+      creatorScan.state = creatorScan.stopRequested ? 'stopped' : 'idle';
+      setStatus(t('discoveredResolved', {
+        discovered: categoryPosts().length,
+        resolved: categoryPosts().filter(creatorReady).length
+      }), 'info');
+    } finally {
+      if (token === creatorPrepareToken) {
+        creatorPreparing = false;
+        if (creatorScan.state === 'discovering' || creatorScan.state === 'stopping') {
+          creatorScan.state = creatorScan.stopRequested ? 'stopped' : 'idle';
+        }
+        if (creatorKey === key) renderCreator();
+      }
+    }
+  }
+
+  async function resolveCreatorPosts(posts) {
+    if (snapshot.kind !== 'profile') return;
+    if (creatorScan.state === 'resolving') return;
+    const key = creatorKey;
+    const target = creatorPosts;
+    const token = ++creatorPrepareToken;
+    const pending = (Array.isArray(posts) && posts.length ? posts : categoryPosts()).filter((post) => !creatorReady(post));
+    if (!pending.length) {
+      setStatus(t('creatorPrepared', { ready: categoryPosts().filter(creatorReady).length, total: categoryPosts().length }), 'info');
+      return;
+    }
+    creatorScan.state = 'resolving';
+    creatorScan.stopRequested = false;
+    creatorPreparing = true;
+    renderCreator();
+    let stopped = false;
+    try {
       for (let offset = 0; offset < pending.length; offset += 2) {
-        if (token !== creatorPrepareToken || creatorKey !== key || snapshot.kind !== 'profile') break;
+        if (token !== creatorPrepareToken || creatorKey !== key || snapshot.kind !== 'profile' || creatorScan.stopRequested) {
+          stopped = true;
+          break;
+        }
         const batch = pending.slice(offset, offset + 2);
         setStatus(t('creatorResolveProgress', { current: offset + batch.length, total: pending.length }), 'info');
         const epoch = requestResolve(batch.map((post) => ({ pageUrl: post.pageUrl, shortcode: post.shortcode, kind: post.kind })));
         await waitForResolve(epoch, batch.length);
         const unresolved = batch.filter((post) => !creatorReady(target.get(post.shortcode || post.id) || post));
-        if (token === creatorPrepareToken) await Promise.all(unresolved.map(async (post) => {
-          const result = await resolveCreatorDetail(post).catch(() => null);
-          if (result?.post) {
-            cacheResolved(result.post, target);
+        if (token === creatorPrepareToken && !creatorScan.stopRequested) {
+          await Promise.all(unresolved.map(async (post) => {
+            if (creatorScan.stopRequested || token !== creatorPrepareToken) return;
+            const result = await resolveCreatorDetail(post).catch(() => null);
+            if (result?.post?.shortcode === post.shortcode && creatorReady(result.post)) {
+              cacheResolved(result.post, target);
+            } else if (token === creatorPrepareToken) {
+              const current = target.get(post.shortcode || post.id);
+              if (current) target.set(current.shortcode || current.id, { ...current, resolveFailed: true });
+            }
             if (creatorPosts === target && snapshot.kind === 'profile') renderCreator();
-          }
-        }));
-        if (token !== creatorPrepareToken || creatorKey !== key || snapshot.kind !== 'profile') break;
+          }));
+        }
+        if (token !== creatorPrepareToken || creatorKey !== key || snapshot.kind !== 'profile' || creatorScan.stopRequested) {
+          stopped = true;
+          break;
+        }
         renderCreator();
       }
     } finally {
       if (token !== creatorPrepareToken) return;
       creatorPreparing = false;
+      const ready = categoryPosts().filter(creatorReady).length;
+      const total = categoryPosts().length;
+      creatorScan.state = stopped || creatorScan.stopRequested
+        ? (ready && ready < total ? 'partial' : 'stopped')
+        : (ready < total ? 'partial' : 'done');
       renderCreator();
-      if (creatorKey === key) setStatus(t('creatorPrepared', {
-        ready: categoryPosts().filter(creatorReady).length, total: categoryPosts().length
-      }), 'info');
+      if (creatorKey === key) setStatus(t('creatorPrepared', { ready, total }), 'info');
     }
+  }
+
+  async function refreshCreatorPosts() {
+    await discoverCreatorPosts({ scroll: false });
+    if (creatorScan.stopRequested || snapshot.kind !== 'profile') return;
+    await resolveCreatorPosts(visibleCreatorPosts());
   }
 
   function profileHeaderDetails() {
@@ -1118,7 +1666,24 @@
     return { avatar: Model.httpsUrl(avatar?.currentSrc || avatar?.src || ''), total };
   }
 
-  function renderCreator() {
+  let creatorRenderRaf = 0;
+  function scheduleRenderCreator(immediate) {
+    if (immediate) {
+      if (creatorRenderRaf) cancelAnimationFrame(creatorRenderRaf);
+      creatorRenderRaf = 0;
+      renderCreatorNow();
+      return;
+    }
+    if (creatorRenderRaf) return;
+    creatorRenderRaf = requestAnimationFrame(() => {
+      creatorRenderRaf = 0;
+      renderCreatorNow();
+    });
+  }
+  function renderCreator(immediate) {
+    scheduleRenderCreator(immediate === true);
+  }
+  function renderCreatorNow() {
     const scrollTop = creatorBody.querySelector('.ig-creator-list')?.scrollTop || 0;
     creatorBody.replaceChildren();
     if (snapshot.kind !== 'profile') {
@@ -1140,7 +1705,11 @@
     }
     const profile = snapshot.creator || {};
     const headerDetails = profileHeaderDetails();
-    const summary = node(creatorBody, 'section', 'ig-creator-summary');
+    const route = Model.routeFromUrl(location.href);
+    const category = route.category === 'reels' ? 'reels' : 'posts';
+    const discovered = categoryPosts().length;
+    const resolved = categoryPosts().filter(creatorReady).length;
+    const summary = node(creatorBody, 'section', 'ig-creator-summary is-primary');
     const main = node(summary, 'div', 'ig-creator-main');
     const avatar = node(main, 'div', 'ig-creator-avatar');
     const avatarUrl = headerDetails.avatar || Model.httpsUrl(profile.avatar || '');
@@ -1154,75 +1723,168 @@
     const username = String(profile.username || '').trim();
     const displayName = String(profile.displayName || '').trim();
     node(identity, 'strong', '', username ? '@' + username : (displayName || t('creator')));
-    node(identity, 'span', 'ig-count', creatorPosts.size
-      ? t('creatorPrepared', { ready: categoryPosts().filter(creatorReady).length, total: categoryPosts().length })
+    node(identity, 'span', 'ig-creator-handle', category === 'reels' ? 'Reels' : 'Posts');
+    node(identity, 'span', 'ig-count', discovered
+      ? t('discoveredResolved', { discovered, resolved })
       : t('scanReady'));
-    const refresh = button(summary, t(creatorPreparing ? 'creatorPreparing' : 'refreshPosts'), 'ig-mini-button ig-scan-btn', () => refreshCreatorPosts().catch((error) => setStatus(error.message, 'error')));
-    refresh.disabled = creatorPreparing;
+    node(identity, 'span', 'ig-muted', t('onlyDiscoveredNote'));
+    const actions = node(summary, 'div', 'ig-creator-actions');
+    const busy = ['discovering', 'resolving', 'stopping'].includes(creatorScan.state) || creatorPreparing;
+    if (busy) {
+      const stop = button(actions, t('stopScan'), 'ig-mini-button', () => {
+        stopCreatorSession();
+        renderCreator();
+      });
+      stop.disabled = creatorScan.state === 'stopping';
+      node(actions, 'span', 'ig-muted', t(creatorScan.state === 'resolving' ? 'scanResolving' : (creatorScan.state === 'stopping' ? 'scanStopped' : 'scanDiscovering')));
+    } else {
+      button(actions, t(discovered ? 'continueScan' : 'startDiscover'), 'ig-mini-button ig-scan-btn ig-scan-primary', () => {
+        discoverCreatorPosts({ scroll: true }).catch((error) => setStatus(error.message, 'error'));
+      });
+      button(actions, t('resolveDiscovered'), 'ig-mini-button', () => {
+        resolveCreatorPosts().catch((error) => setStatus(error.message, 'error'));
+      });
+      button(actions, t('refreshPosts'), 'ig-mini-button', () => {
+        refreshCreatorPosts().catch((error) => setStatus(error.message, 'error'));
+      });
+    }
+
+    const filters = node(creatorBody, 'div', 'ig-creator-filters');
+    const typeSelect = node(filters, 'select', 'ig-filter-select');
+    [['all', 'filterAll'], ['image', 'pageTypeImage'], ['video', 'pageTypeVideo'], ['carousel', 'pageTypeCarousel'], ['reel', 'pageTypeReel']].forEach(([value, key]) => {
+      const option = node(typeSelect, 'option', '', t(key));
+      option.value = value;
+    });
+    typeSelect.value = creatorFilter.type;
+    typeSelect.addEventListener('change', () => { creatorFilter.type = typeSelect.value; renderCreator(); });
+    const downloadSelect = node(filters, 'select', 'ig-filter-select');
+    [['all', 'filterDownloadAll'], ['new', 'filterNotDownloaded'], ['partial', 'filterPartialDownload'], ['done', 'filterDownloaded']].forEach(([value, key]) => {
+      const option = node(downloadSelect, 'option', '', t(key));
+      option.value = value;
+    });
+    downloadSelect.value = creatorFilter.download;
+    downloadSelect.addEventListener('change', () => { creatorFilter.download = downloadSelect.value; renderCreator(); });
+    const resolveSelect = node(filters, 'select', 'ig-filter-select');
+    [['all', 'filterResolveAll'], ['pending', 'filterPendingResolve'], ['ready', 'filterReadyResolve'], ['failed', 'filterFailedResolve']].forEach(([value, key]) => {
+      const option = node(resolveSelect, 'option', '', t(key));
+      option.value = value;
+    });
+    resolveSelect.value = creatorFilter.resolve;
+    resolveSelect.addEventListener('change', () => { creatorFilter.resolve = resolveSelect.value; renderCreator(); });
+    const search = node(filters, 'input', 'ig-filter-search');
+    search.type = 'search';
+    search.placeholder = t('searchPosts');
+    search.value = creatorFilter.query;
+    search.addEventListener('input', () => {
+      clearTimeout(creatorSearchTimer);
+      creatorSearchTimer = setTimeout(() => {
+        creatorFilter.query = search.value || '';
+        renderCreator();
+      }, 300);
+    });
+
     const tools = node(creatorBody, 'div', 'ig-list-toolbar');
-    node(tools, 'span', 'ig-list-count', t('listVideoCount', { count: categoryPosts().length }));
+    const filteredCountLabel = node(tools, 'span', 'ig-list-count', t('listVideoCount', { count: 0 }));
     const toolActions = node(tools, 'div', 'ig-list-actions');
-    button(toolActions, t('selectAllShort'), 'ig-mini-button', () => { selectedPosts = new Set(visibleCreatorPosts().map((item) => item.shortcode || item.id)); renderCreator(); });
+    button(toolActions, t('selectAllShort'), 'ig-mini-button', async () => {
+      const done = await creatorCompletedKeySet();
+      selectedPosts = new Set(filteredCreatorPosts(done).map((item) => item.shortcode || item.id));
+      renderCreator();
+    });
+    button(toolActions, t('invertSelection'), 'ig-mini-button', async () => {
+      const done = await creatorCompletedKeySet();
+      const next = new Set(selectedPosts);
+      filteredCreatorPosts(done).forEach((item) => {
+        const id = item.shortcode || item.id;
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+      });
+      selectedPosts = next;
+      renderCreator();
+    });
     button(toolActions, t('selectNewShort'), 'ig-mini-button', async () => {
-      const target = creatorPosts;
-      const key = creatorKey;
-      const done = await completedKeys();
-      if (target !== creatorPosts || key !== creatorKey) return;
-      selectedPosts = new Set(visibleCreatorPosts().filter((post) => !(post.media || []).every((media) => done.has(downloadKey(post, media)))).map((item) => item.shortcode || item.id));
+      const done = await creatorCompletedKeySet(true);
+      selectedPosts = new Set(filteredCreatorPosts(done)
+        .filter((post) => creatorDownloadState(post, done) !== 'done')
+        .map((item) => item.shortcode || item.id));
       renderCreator();
     });
     button(toolActions, t('clearShort'), 'ig-mini-button', () => { selectedPosts = new Set(); renderCreator(); });
+
     const list = node(creatorBody, 'div', 'ig-creator-list');
-    const visible = visibleCreatorPosts();
-    if (!visible.length) {
-      list.classList.add('is-empty');
-      const empty = node(list, 'div', 'ig-empty-card');
-      empty.setAttribute('role', 'status');
-      creatorEmptyIcon(empty);
-      node(empty, 'strong', '', t('creatorEmptyTitle'));
-      node(empty, 'p', '', t('creatorEmptyDetail'));
-    }
-    visible.forEach((post) => {
-      const row = node(list, 'article', 'ig-creator-item');
-      const check = node(row, 'input', 'ig-checkbox');
-      check.type = 'checkbox';
-      const id = post.shortcode || post.id;
-      check.checked = selectedPosts.has(id);
-      check.addEventListener('change', () => {
-        if (check.checked) selectedPosts.add(id);
-        else selectedPosts.delete(id);
-        const count = creatorBody.querySelector('.ig-creator-selection-count');
-        if (count) count.textContent = t('selectedCount', { count: selectedPosts.size });
-        const addButton = creatorBody.querySelector('.ig-creator-selection .ig-dl-btn');
-        if (addButton) addButton.disabled = !selectedPosts.size;
+    creatorCompletedKeySet().then((doneKeys) => {
+      if (!creatorBody.contains(list)) return;
+      const filtered = filteredCreatorPosts(doneKeys);
+      const visible = filtered.slice(0, creatorVisibleLimit);
+      const hiddenSelected = [...selectedPosts].filter((id) => !filtered.some((post) => (post.shortcode || post.id) === id)).length;
+      filteredCountLabel.textContent = t('filteredSelectedCount', {
+        discovered,
+        filtered: filtered.length,
+        selected: selectedPosts.size
       });
-      const slot = node(row, 'div', 'ig-creator-cover-slot');
-      const poster = Model.httpsUrl(post.media?.[0]?.posterUrl || '');
-      const placeholder = node(slot, 'div', 'ig-creator-cover ig-creator-cover-ph' + (poster ? ' hidden' : ''));
-      if (poster) {
-        const thumb = node(slot, 'img', 'ig-creator-cover');
-        thumb.alt = '';
-        thumb.referrerPolicy = 'no-referrer';
-        thumb.loading = 'lazy';
-        thumb.addEventListener('error', () => { thumb.remove(); placeholder.classList.remove('hidden'); }, { once: true });
-        thumb.src = poster;
+      list.replaceChildren();
+      if (!visible.length) {
+        list.classList.add('is-empty');
+        const empty = node(list, 'div', 'ig-empty-card');
+        empty.setAttribute('role', 'status');
+        creatorEmptyIcon(empty);
+        node(empty, 'strong', '', t('creatorEmptyTitle'));
+        node(empty, 'p', '', t('creatorEmptyDetail'));
+      } else list.classList.remove('is-empty');
+      visible.forEach((post) => {
+        const row = node(list, 'article', 'ig-creator-item');
+        const check = node(row, 'input', 'ig-checkbox');
+        check.type = 'checkbox';
+        const id = post.shortcode || post.id;
+        check.checked = selectedPosts.has(id);
+        check.addEventListener('change', () => {
+          if (check.checked) selectedPosts.add(id);
+          else selectedPosts.delete(id);
+          const count = creatorBody.querySelector('.ig-creator-selection-count');
+          if (count) count.textContent = t('selectedCount', { count: selectedPosts.size });
+          const addButton = creatorBody.querySelector('.ig-creator-selection .ig-dl-btn');
+          if (addButton) addButton.disabled = !selectedPosts.size || creatorEnqueueLock;
+        });
+        const slot = node(row, 'div', 'ig-creator-cover-slot');
+        const poster = Model.httpsUrl(post.media?.[0]?.posterUrl || '');
+        const placeholder = node(slot, 'div', 'ig-creator-cover ig-creator-cover-ph' + (poster ? ' hidden' : ''));
+        if (poster) {
+          const thumb = node(slot, 'img', 'ig-creator-cover');
+          thumb.alt = '';
+          thumb.referrerPolicy = 'no-referrer';
+          thumb.loading = 'lazy';
+          thumb.addEventListener('error', () => { thumb.remove(); placeholder.classList.remove('hidden'); }, { once: true });
+          thumb.src = poster;
+        }
+        const body = node(row, 'div', 'ig-creator-item-body');
+        const link = node(body, 'a', 'ig-creator-item-title', post.title || id);
+        link.href = post.pageUrl || ('https://www.instagram.com/p/' + (post.shortcode || '') + '/');
+        link.target = '_blank';
+        const downloadState = creatorDownloadState(post, doneKeys);
+        node(body, 'div', 'ig-creator-item-meta', [
+          pageTypeLabel(post),
+          post.media?.length ? t('mediaCount', { count: post.media.length }) : '',
+          post.publishTime ? post.publishTime.slice(0, 10) : '',
+          downloadState === 'done' ? t('filterDownloaded') : (downloadState === 'partial' ? t('filterPartialDownload') : '')
+        ].filter(Boolean).join(' · '));
+        if (!creatorReady(post)) node(body, 'span', 'ig-creator-resource-status', t(post.resolveFailed ? 'filterFailedResolve' : 'creatorNeedsResolve'));
+      });
+      if (filtered.length > creatorVisibleLimit) {
+        button(list, t('creatorLoadMore'), 'ig-mini-button ig-creator-load-more', () => {
+          creatorVisibleLimit += 60;
+          renderCreator();
+        });
       }
-      const body = node(row, 'div', 'ig-creator-item-body');
-      const link = node(body, 'a', 'ig-creator-item-title', post.title || id);
-      link.href = post.pageUrl || ('https://www.instagram.com/p/' + (post.shortcode || '') + '/');
-      link.target = '_blank';
-      node(body, 'div', 'ig-creator-item-meta', [pageTypeLabel(post), post.media?.length ? t('mediaCount', { count: post.media.length }) : '', post.publishTime ? post.publishTime.slice(0, 10) : ''].filter(Boolean).join(' · '));
-      if (!creatorReady(post)) node(body, 'span', 'ig-creator-resource-status', t('creatorNeedsResolve'));
+      const selection = creatorBody.querySelector('.ig-creator-selection') || node(creatorBody, 'div', 'ig-creator-selection');
+      selection.replaceChildren();
+      node(selection, 'p', 'ig-creator-selection-count', t('selectedCount', { count: selectedPosts.size }));
+      if (hiddenSelected) node(selection, 'p', 'ig-muted', t('hiddenSelectedCount', { count: hiddenSelected }));
+      const add = button(selection, t('addToQueue'), 'ig-dl-btn', () => enqueueSelectedCreator().catch((error) => setStatus(error.message, 'error')));
+      add.disabled = !selectedPosts.size || creatorEnqueueLock;
+      list.scrollTop = scrollTop;
+    }).catch(() => {
+      filteredCountLabel.textContent = t('listVideoCount', { count: discovered });
     });
-    if (categoryPosts().length > creatorVisibleLimit) button(creatorBody, t('creatorLoadMore'), 'ig-mini-button ig-creator-load-more', () => {
-      creatorVisibleLimit += 60;
-      renderCreator();
-    });
-    const selection = node(creatorBody, 'div', 'ig-creator-selection');
-    node(selection, 'p', 'ig-creator-selection-count', t('selectedCount', { count: selectedPosts.size }));
-    const add = button(selection, t('addToQueue'), 'ig-dl-btn', () => enqueueSelectedCreator().catch((error) => setStatus(error.message, 'error')));
-    add.disabled = !selectedPosts.size;
-    list.scrollTop = scrollTop;
   }
 
   function requestResolve(posts) {
@@ -1250,20 +1912,68 @@
   }
 
   async function enqueueSelectedCreator() {
-    const selected = [...creatorPosts.values()].filter((post) => selectedPosts.has(post.shortcode || post.id));
+    if (creatorEnqueueLock) return;
+    const source = creatorPosts;
+    const selectedSnapshot = [...selectedPosts];
+    const selected = selectedSnapshot
+      .map((id) => source.get(id))
+      .filter(Boolean);
     if (!selected.length) {
       setStatus(t('noSelectedVideos'), 'warn');
       return;
     }
-    const tasks = [];
-    for (const chosen of selected) {
-      const post = creatorPosts.get(chosen.shortcode || chosen.id) || chosen;
-      const items = post.media || [];
-      if (!creatorReady(post)) continue;
-      const result = await enqueueMedia(post, items, { queue: 'creator' });
-      if (result.added || result.duplicateCount) tasks.push(post);
+    creatorEnqueueLock = true;
+    renderCreator();
+    const batchId = 'batch-' + Date.now().toString(36);
+    const clientRequestId = batchId + '-' + Math.random().toString(36).slice(2, 6);
+    let added = 0;
+    let duplicate = 0;
+    let invalid = 0;
+    let skipped = 0;
+    let cancelled = 0;
+    try {
+      for (const chosen of selected) {
+        if (creatorPosts !== source || snapshot.kind !== 'profile') {
+          cancelled += 1;
+          break;
+        }
+        let post = source.get(chosen.shortcode || chosen.id) || chosen;
+        if (!creatorReady(post) && post.shortcode) {
+          const result = await resolveCreatorDetail(post).catch(() => null);
+          if (creatorPosts !== source || snapshot.kind !== 'profile') {
+            cancelled += 1;
+            break;
+          }
+          if (result?.post?.shortcode === post.shortcode && creatorReady(result.post)) {
+            cacheResolved(result.post, source);
+            post = source.get(post.shortcode) || result.post;
+          }
+        }
+        if (!creatorReady(post)) {
+          skipped += 1;
+          continue;
+        }
+        const mediaItems = (post.media || []).filter((media) => pickResource(media)?.url);
+        if (!mediaItems.length) {
+          invalid += 1;
+          continue;
+        }
+        const result = await enqueueMedia(post, mediaItems, {
+          queue: 'creator',
+          batchId,
+          clientRequestId,
+          scopeKey: creatorScopeKey()
+        });
+        added += Number(result?.added) || 0;
+        duplicate += Number(result?.duplicateCount) || 0;
+        invalid += Number(result?.invalidCount) || 0;
+      }
+      setStatus(t('batchResultSummary', { added, duplicate, invalid, skipped: skipped + cancelled }), added ? 'info' : 'warn');
+      creatorCompletedCache.at = 0;
+    } finally {
+      creatorEnqueueLock = false;
+      renderCreator();
     }
-    if (tasks.length < selected.length) setStatus(t('creatorResolvePartial', { count: selected.length - tasks.length }), 'warn');
   }
 
   const FILENAME_PRESETS = {
@@ -1275,11 +1985,17 @@
   };
   const FILENAME_CHIPS = [
     ['title', 'chipTitle'],
+    ['shortcode', 'chipShortcode'],
+    ['mediaId', 'chipMediaId'],
     ['author', 'chipAuthor'],
-    ['id', 'chipId'],
     ['index', 'chipIndex'],
+    ['type', 'chipType'],
+    ['likes', 'chipLikes'],
+    ['comments', 'chipComments'],
     ['quality', 'chipQuality'],
-    ['date', 'chipDate']
+    ['date', 'chipDate'],
+    ['year', 'chipYear'],
+    ['month', 'chipMonth']
   ];
 
   function themeChoices() {
@@ -1290,6 +2006,11 @@
     }));
   }
 
+  function paintThemeSwatch(node, id) {
+    const preview = shell.theme?.preview?.(id);
+    if (node && preview) node.style.backgroundImage = preview;
+  }
+
   function syncThemePicker(themeControl) {
     if (!themeControl) return;
     const currentId = shell.theme?.current?.() || 'default';
@@ -1297,10 +2018,65 @@
     const currentLabel = themeControl.querySelector('.ig-dl-settings-theme-current-label');
     const currentSwatch = themeControl.querySelector('.ig-dl-settings-theme-current-swatch');
     if (currentLabel) currentLabel.textContent = current?.name || t('themeInstagram');
-    if (currentSwatch) currentSwatch.dataset.theme = currentId === 'default' ? 'instagram' : currentId;
+    if (currentSwatch) {
+      currentSwatch.dataset.theme = currentId === 'default' ? 'instagram' : currentId;
+      paintThemeSwatch(currentSwatch, currentId);
+    }
     themeControl.querySelectorAll('[data-theme-option]').forEach((option) => {
       option.setAttribute('aria-selected', String(option.dataset.themeOption === currentId));
     });
+  }
+
+  function fillRelatedSheet(body) {
+    const store = DownloaderKit.runtime.detectStore();
+    const extensions = [
+      [
+        "TikTok",
+        "tiktok",
+        {
+          "chrome": "https://chromewebstore.google.com/detail/hbmppppjeddldpdcpfkhbdahblilefhj",
+          "edge": "https://microsoftedge.microsoft.com/addons/detail/bbcmgjhojjhlfcmbfbpgbgdeigeobilo",
+          "firefox": "https://addons.mozilla.org/firefox/addon/tiktok-v-downloader/"
+        }
+      ],
+      [
+        "Facebook",
+        "facebook",
+        {
+          "chrome": "https://chromewebstore.google.com/detail/mlpibcfbjokgilebjipogfjllpibjjnd",
+          "firefox": "https://addons.mozilla.org/firefox/addon/facebook-downloader-videos/"
+        }
+      ],
+      [
+        "X (Twitter)",
+        "x",
+        {
+          "chrome": "https://chromewebstore.google.com/detail/faffdoibnllndacnkfcfdeenpaemmoni",
+          "edge": "https://microsoftedge.microsoft.com/addons/detail/lnjflngbajdhcpjbeoamfaegldcchbeo",
+          "firefox": "https://addons.mozilla.org/firefox/addon/x-downloader-twitter/"
+        }
+      ]
+    ];
+    const list = node(body, 'div', 'ig-related-list');
+    for (const [name, key, stores] of extensions) {
+      if (store === 'edge' && key === 'facebook' && !stores.edge) continue;
+      const row = node(list, 'div', 'ig-related-item');
+      const icon = node(row, 'img', 'ig-related-icon');
+      icon.src = DownloaderKit.runtime.getApi().runtime.getURL('icons/related-' + key + '.png');
+      icon.alt = '';
+      const details = node(row, 'div', 'ig-related-details');
+      node(details, 'strong', '', name);
+      node(details, 'p', 'ig-related-description', t('relatedDescription' + key));
+      const url = DownloaderKit.localConfig.pickRatingUrl(stores, store);
+      if (!url) {
+        node(row, 'span', 'ig-muted', t('relatedUnavailable'));
+        continue;
+      }
+      const link = node(row, 'a', 'ig-mini-button', t('relatedViewStore') + ' ↗');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+    }
   }
 
   function fillSettingsSheet(body) {
@@ -1308,6 +2084,27 @@
     body.replaceChildren();
     const root = document.createElement('div');
     root.className = 'ig-dl-settings';
+
+    const workbenchRow = document.createElement('div');
+    workbenchRow.className = 'ig-dl-settings-row';
+    const workbenchLabel = document.createElement('span');
+    workbenchLabel.textContent = t('tasksCenter');
+    const workbenchBtn = document.createElement('button');
+    workbenchBtn.type = 'button';
+    workbenchBtn.className = 'ig-dl-settings-theme-trigger';
+    const workbenchLabelText = {
+      'zh-CN': '打开管理工作台',
+      'zh-TW': '開啟管理工作台',
+      ja: 'ワークベンチを開く',
+      ko: '워크벤치 열기',
+      ru: 'Открыть workbench'
+    };
+    workbenchBtn.textContent = workbenchLabelText[DownloaderKit.i18n?.language?.()] || 'Open workbench';
+    workbenchBtn.addEventListener('click', () => {
+      window.open(EXT.runtime.getURL('workbench/index.html'), '_blank', 'noopener');
+    });
+    workbenchRow.append(workbenchLabel, workbenchBtn);
+    root.appendChild(workbenchRow);
 
     const themeRow = document.createElement('div');
     themeRow.className = 'ig-dl-settings-row';
@@ -1344,6 +2141,7 @@
         const swatch = document.createElement('span');
         swatch.className = 'ig-dl-settings-theme-swatch';
         swatch.dataset.theme = theme.id === 'default' ? 'instagram' : theme.id;
+        paintThemeSwatch(swatch, theme.id);
         swatch.setAttribute('aria-hidden', 'true');
         const optionLabel = document.createElement('span');
         optionLabel.textContent = theme.name;
@@ -1386,10 +2184,7 @@
     const languageSelect = document.createElement('select');
     languageSelect.className = 'ig-dl-settings-select';
     languageSelect.setAttribute('aria-label', t('language'));
-    [
-      ['en', t('english')],
-      ['zh-CN', t('chinese')]
-    ].forEach(([value, label]) => {
+    DownloaderKit.i18n.languages.forEach(([value, label]) => {
       const option = document.createElement('option');
       option.value = value;
       option.textContent = label;
@@ -1398,13 +2193,51 @@
     languageSelect.value = DownloaderKit.i18n?.language?.() || 'en';
     languageSelect.addEventListener('mousedown', () => setThemeMenuOpen(false));
     languageSelect.addEventListener('change', () => {
-      const value = languageSelect.value === 'en' ? 'en' : 'zh-CN';
-      DownloaderKit.i18n.save(value).then(() => applyLanguage()).catch(() => {});
+      const value = languageSelect.value;
+      DownloaderKit.i18n.save(value).catch((error) => {
+        languageSelect.value = DownloaderKit.i18n.language();
+        status.textContent = error?.message || t('themeSaveFailed');
+      });
     });
     languageWrap.appendChild(languageSelect);
     languageControl.appendChild(languageWrap);
     languageRow.append(languageLabel, languageControl);
     root.appendChild(languageRow);
+
+    const layoutRow = node(root, 'label', 'ig-dl-settings-row');
+    node(layoutRow, 'span', '', t('panelLayout'));
+    const layoutControl = node(layoutRow, 'span', 'ig-dl-settings-control');
+    const layoutWrap = node(layoutControl, 'span', 'ig-dl-settings-select-wrap');
+    const layoutSelect = node(layoutWrap, 'select', 'ig-dl-settings-select');
+    for (const [value, label] of [['auto', 'panelLayoutAuto'], ['standard', 'panelLayoutStandard'], ['compact', 'panelLayoutCompact']]) {
+      node(layoutSelect, 'option', '', t(label)).value = value;
+    }
+    layoutSelect.value = prefs.panelLayout || 'auto';
+    layoutSelect.addEventListener('change', async () => {
+      const previous = prefs.panelLayout;
+      try {
+        await savePrefs({ panelLayout: layoutSelect.value });
+        positionFeedPanel();
+      } catch (error) {
+        prefs = { ...prefs, panelLayout: previous };
+        layoutSelect.value = previous;
+        status.textContent = error?.message || t('themeSaveFailed');
+      }
+    });
+
+
+    const locationRow = node(root, 'div', 'ig-dl-settings-row ig-dl-settings-location');
+    node(locationRow, 'span', '', t('downloadLocation'));
+    const locationButton = node(locationRow, 'button', 'ig-dl-settings-theme-trigger', t('browserDownloadLocation'));
+    locationButton.type = 'button';
+    locationButton.addEventListener('mousedown', () => setThemeMenuOpen(false));
+    locationButton.addEventListener('click', async () => {
+      try {
+        await send('INSTAGRAM_DL_OPEN_DOWNLOAD_SETTINGS');
+      } catch (_) {
+        locationButton.textContent = t('downloadLocationOpenFailed');
+      }
+    });
 
     const presetRow = document.createElement('div');
     presetRow.className = 'ig-dl-settings-row';
@@ -1490,22 +2323,113 @@
     reset.textContent = t('resetDefault');
     foot.append(status, reset);
     root.appendChild(foot);
+
+    const folderRow = node(root, 'label', 'ig-dl-settings-row');
+    node(folderRow, 'span', '', t('folderLayout') || 'Folder layout');
+    const folderControl = node(folderRow, 'span', 'ig-dl-settings-control');
+    const folderWrap = node(folderControl, 'span', 'ig-dl-settings-select-wrap');
+    const folderSelect = node(folderWrap, 'select', 'ig-dl-settings-select');
+    for (const [value, label] of [
+      ['flat', 'folderFlat'],
+      ['author', 'folderAuthor'],
+      ['author-type', 'folderAuthorType'],
+      ['author-month', 'folderAuthorMonth'],
+      ['author-shortcode', 'folderAuthorShortcode']
+    ]) {
+      node(folderSelect, 'option', '', t(label) || label).value = value;
+    }
+    folderSelect.value = prefs.folderLayout || 'flat';
+    folderSelect.addEventListener('change', async () => {
+      try {
+        await savePrefs({
+          folderLayout: folderSelect.value,
+          creatorFolders: folderSelect.value !== 'flat',
+          carouselFolders: folderSelect.value !== 'flat'
+        });
+        status.textContent = t('saved');
+      } catch (err) {
+        folderSelect.value = prefs.folderLayout || 'flat';
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
+    const metaRow = node(root, 'label', 'ig-dl-ad-setting');
+    const metaToggle = node(metaRow, 'input', '');
+    metaToggle.type = 'checkbox';
+    metaToggle.checked = prefs.saveMetadata === true;
+    const metaText = node(metaRow, 'span', 'ig-dl-ad-setting-text');
+    node(metaText, 'strong', 'ig-dl-ad-setting-title', t('saveMetadata') || 'Save metadata files');
+    node(metaText, 'span', 'ig-dl-ad-setting-hint', t('saveMetadataHint') || 'Also write caption.txt and metadata.json (no signed URLs).');
+    metaToggle.addEventListener('change', async () => {
+      try {
+        await savePrefs({ saveMetadata: metaToggle.checked });
+        status.textContent = t('saved');
+      } catch (err) {
+        metaToggle.checked = prefs.saveMetadata === true;
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
+    const validateRow = node(root, 'label', 'ig-dl-ad-setting');
+    const validateToggle = node(validateRow, 'input', '');
+    validateToggle.type = 'checkbox';
+    validateToggle.checked = prefs.validateMedia === true;
+    const validateText = node(validateRow, 'span', 'ig-dl-ad-setting-text');
+    node(validateText, 'strong', 'ig-dl-ad-setting-title', t('validateMedia') || 'Probe video headers');
+    node(validateText, 'span', 'ig-dl-ad-setting-hint', t('validateMediaHint') || 'Optional preflight for MP4 ftyp; may skip some valid videos.');
+    validateToggle.addEventListener('change', async () => {
+      try {
+        await savePrefs({ validateMedia: validateToggle.checked });
+        status.textContent = t('saved');
+      } catch (err) {
+        validateToggle.checked = prefs.validateMedia === true;
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
     const adSetting = node(root, 'label', 'ig-dl-ad-setting');
     const adToggle = node(adSetting, 'input', '');
     adToggle.type = 'checkbox';
     adToggle.checked = prefs.hideAds === true;
-    node(adSetting, 'span', '', t('hideAds'));
-    node(root, 'p', 'ig-muted', t('hideAdsHint'));
+    const adText = node(adSetting, 'span', 'ig-dl-ad-setting-text');
+    node(adText, 'strong', 'ig-dl-ad-setting-title', t('hideAds'));
+    node(adText, 'span', 'ig-dl-ad-setting-hint', t('hideAdsHint'));
     adToggle.addEventListener('change', async () => {
       try {
         await savePrefs({ hideAds: adToggle.checked });
         addFeedEntries();
       } catch (error) { setStatus(error.message, 'error'); }
     });
+    const feedbackCard = node(root, 'div', 'ig-dl-settings-support-card ig-dl-settings-feedback');
+    node(feedbackCard, 'span', 'ig-dl-settings-support-label', t('feedback'));
+    node(feedbackCard, 'strong', 'ig-dl-settings-support-email', 'hangdudu0@agent.qq.com');
+    const copyEmail = button(feedbackCard, t('copy'), 'ig-dl-settings-support-action', async () => {
+      try {
+        await navigator.clipboard.writeText('hangdudu0@agent.qq.com');
+        copyEmail.textContent = t('copied');
+      } catch (_) {
+        status.textContent = 'hangdudu0@agent.qq.com';
+      }
+    });
+    const ratingCard = node(root, 'div', 'ig-dl-settings-support-card ig-dl-settings-rating-card');
+    node(ratingCard, 'strong', 'ig-dl-settings-rating-title', t('settingsRatingTitle'));
+    const store = DownloaderKit.runtime.detectStore();
+    const storeLabel = { edge: 'Edge', chrome: 'Chrome', firefox: 'Firefox' }[store];
+    let ratingHref = '';
+    const rate = button(ratingCard, t('loading'), 'ig-dl-settings-support-action', () => {
+      if (ratingHref) window.open(ratingHref, '_blank', 'noopener,noreferrer');
+    });
+    rate.disabled = true;
+    shell.getLocalConfig().then((config) => {
+      ratingHref = DownloaderKit.localConfig.pickRatingUrl(config.rating, store);
+      rate.textContent = ratingHref ? t('settingsRatingShort', { store: storeLabel }) : t('settingsRatingUnavailable');
+      rate.disabled = !ratingHref;
+    }).catch(() => {
+      rate.textContent = t('settingsRatingUnavailable');
+    });
     body.appendChild(root);
     syncThemePicker(themeControl);
 
-    let saveTimer = 0;
     function matchPreset(value) {
       const text = String(value || '').trim();
       for (const [key, tpl] of Object.entries(FILENAME_PRESETS)) {
@@ -1530,7 +2454,12 @@
           title: t('sampleTitle'),
           author: t('sampleAuthor'),
           id: 'CxyzSample01',
+          shortcode: 'CxyzSample01',
+          mediaId: '3456789012345678901',
           index: 2,
+          views: 12000,
+          likes: 1200,
+          comments: 80,
           quality: '1440x1800'
         }, 'jpg');
         error.hidden = true;
@@ -1557,7 +2486,8 @@
         return;
       }
       try {
-        await shell.settings.save(nextTemplate);
+        filenameSave = filenameSave.catch(() => {}).then(() => shell.settings.save(nextTemplate));
+        await filenameSave;
         if (activeMode === 'current') renderCurrent();
         status.textContent = showOk ? t('saved') : '';
       } catch (err) {
@@ -1566,8 +2496,7 @@
     }
     function queueSave() {
       status.textContent = '';
-      clearTimeout(saveTimer);
-      saveTimer = setTimeout(() => { persist(true); }, 280);
+      void persist(true);
     }
     preset.addEventListener('change', () => {
       if (preset.value !== 'custom' && FILENAME_PRESETS[preset.value]) template.value = FILENAME_PRESETS[preset.value];
@@ -1581,9 +2510,9 @@
       queueSave();
     });
     reset.addEventListener('click', async () => {
-      clearTimeout(saveTimer);
       try {
-        const saved = await shell.settings.save(DEFAULT_PREFS.filenameTemplate);
+        filenameSave = filenameSave.catch(() => {}).then(() => shell.settings.save(DEFAULT_PREFS.filenameTemplate));
+        const saved = await filenameSave;
         applyForm(saved);
         if (activeMode === 'current') renderCurrent();
         status.textContent = t('restored');
@@ -1598,22 +2527,25 @@
   }
 
   function applyLanguage() {
+    syncFloatingEntry();
     const root = document.getElementById('instagram-dl-root');
     DownloaderKit.i18n.apply(root || ui);
     const toggle = document.getElementById('instagram-dl-toggle');
-    if (toggle) toggle.title = t('appTitle');
+    if (toggle) toggle.title = t(toggle.getAttribute('aria-expanded') === 'true' ? 'close' : 'openPanel');
     renderView();
     if (settingsBody?.isConnected) {
       const pageTitle = document.getElementById('instagram-dl-info-title');
       const pageDate = document.getElementById('instagram-dl-info-date');
       if (pageTitle) pageTitle.textContent = t('settings');
       if (pageDate) {
-        pageDate.textContent = t('settingsHint');
-        pageDate.hidden = false;
+        pageDate.textContent = '';
+        pageDate.hidden = true;
       }
       fillSettingsSheet(settingsBody);
     }
   }
+
+  DownloaderKit.i18n.onChange(applyLanguage);
 
   document.addEventListener('pointerdown', (event) => {
     const themeControl = document.querySelector('.ig-dl-settings-theme-control');
@@ -1624,15 +2556,35 @@
   });
 
   async function savePrefs(patch) {
-    prefs = { ...prefs, ...patch };
-    await DownloaderKit.runtime.storageSet({ [PREFS_KEY]: prefs }, EXT);
+    const result = await send('INSTAGRAM_DL_SETTINGS_UPDATE', {
+      patch,
+      expectedRevision: prefs.revision
+    }).catch(async () => {
+      const next = { ...prefs, ...patch, revision: (Number(prefs.revision) || 0) + 1 };
+      await DownloaderKit.runtime.storageSet({ [PREFS_KEY]: next }, EXT);
+      return { ok: true, settings: next };
+    });
+    if (result?.ok === false && result.errorCode === 'revision_conflict') {
+      prefs = { ...DEFAULT_PREFS, ...(result.settings || {}) };
+      const retry = await send('INSTAGRAM_DL_SETTINGS_UPDATE', { patch, expectedRevision: prefs.revision });
+      if (retry?.settings) prefs = { ...DEFAULT_PREFS, ...retry.settings };
+    } else if (result?.settings) {
+      prefs = { ...DEFAULT_PREFS, ...result.settings };
+    } else {
+      prefs = { ...prefs, ...patch };
+    }
     syncFloatingEntry();
     updateAdVisibility();
   }
 
   async function loadPrefs() {
-    const stored = await DownloaderKit.runtime.storageGet([PREFS_KEY], EXT);
-    if (stored?.[PREFS_KEY] && typeof stored[PREFS_KEY] === 'object') prefs = { ...DEFAULT_PREFS, ...stored[PREFS_KEY] };
+    const remote = await send('INSTAGRAM_DL_SETTINGS_GET').catch(() => null);
+    if (remote?.settings) {
+      prefs = { ...DEFAULT_PREFS, ...remote.settings };
+    } else {
+      const stored = await DownloaderKit.runtime.storageGet([PREFS_KEY], EXT);
+      if (stored?.[PREFS_KEY] && typeof stored[PREFS_KEY] === 'object') prefs = { ...DEFAULT_PREFS, ...stored[PREFS_KEY] };
+    }
     updateAdVisibility();
   }
 
@@ -1693,9 +2645,18 @@
   let snapshotReadToken = 0;
   async function onSnapshot(payload) {
     if (!payload || (payload.url && payload.url !== location.href)) return;
+    syncViewerScope();
     const readToken = ++snapshotReadToken;
     const readUrl = location.href;
     const detailRoute = Model.routeFromUrl(readUrl);
+    if (detailRoute.kind === 'unsupported') {
+      payload = { ...payload, kind: 'unsupported', post: null, posts: [], stories: [] };
+      viewedPost = null;
+      viewedPostArticle = null;
+      viewedPostLoading = false;
+      viewedPostToken += 1;
+      activeMode = 'current';
+    }
     if (['post', 'reel'].includes(detailRoute.kind) && detailRoute.shortcode) {
       let cached = resourceCache.get(detailRoute.shortcode);
       if (!creatorReady(cached || {})) {
@@ -1703,14 +2664,26 @@
         cached = result?.posts?.find((post) => post.shortcode === detailRoute.shortcode);
       }
       if (readToken !== snapshotReadToken || readUrl !== location.href) return;
-      if (creatorReady(cached || {})) {
+      if (cacheEntryUsable(cached) && creatorReady(cached) && cached.shortcode === detailRoute.shortcode) {
         resourceCache.set(detailRoute.shortcode, cached);
         payload = { ...payload, post: cached };
       }
     }
+    if (detailRoute.kind === 'story' && payload.post && !postMatchesRoute(payload.post, detailRoute)) {
+      payload = { ...payload, post: null, reason: detailRoute.storyId ? 'identityMismatch' : (payload.reason || 'unrecognized') };
+    }
+    if ((detailRoute.kind === 'post' || detailRoute.kind === 'reel') && payload.post
+      && detailRoute.shortcode && payload.post.shortcode !== detailRoute.shortcode) {
+      payload = { ...payload, post: null, reason: 'identityMismatch' };
+    }
     const previousKind = snapshot.kind;
     const previousCreator = snapshot.creator;
     snapshot = payload;
+    if (viewedPost?.shortcode && payload.post?.shortcode === viewedPost.shortcode && creatorReady(payload.post)) {
+      viewedPost = viewedPostArticle ? mergeFeedAuthors(payload.post, viewedPostArticle) : payload.post;
+      viewedPostLoading = false;
+      cacheResolved(viewedPost);
+    }
     syncFloatingEntry();
     const currentRoute = Model.routeFromUrl(location.href);
     if (['post', 'reel'].includes(currentRoute.kind) && currentRoute.shortcode &&
@@ -1747,6 +2720,9 @@
       viewedPostToken += 1;
       creatorPrepareToken += 1;
       creatorPreparing = false;
+      creatorScan = { id: '', state: 'idle', stopRequested: false };
+      creatorFilter = { type: 'all', download: 'all', resolve: 'all', query: '' };
+      creatorCompletedCache = { at: 0, keys: new Set() };
       window.postMessage({ source: CONTENT_SOURCE, type: 'CANCEL_RESOLVE' }, location.origin);
       setStatus('', 'info');
       selectedPosts = new Set();
@@ -1772,17 +2748,25 @@
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.origin !== location.origin) return;
     if (event.data?.source === SOURCE && event.data?.type === 'SNAPSHOT') onSnapshot(event.data.payload).catch(() => {});
-    if (event.data?.source === SOURCE && event.data?.type === 'RESOLVE_RESULT' && event.data.post) {
+    if (event.data?.source === SOURCE && event.data?.type === 'RESOLVE_RESULT') {
+      if (Number.isFinite(Number(event.data.epoch)) && Number(event.data.epoch) !== resolveEpoch) return;
+      if (event.data.ok === false && !event.data.post) return;
+      const resolvedPost = event.data.post;
+      if (!resolvedPost) return;
+      const currentRoute = Model.routeFromUrl(location.href);
       const currentProfile = snapshot.kind === 'profile' &&
-        event.data.post.author?.username?.toLowerCase() === String(creatorKey).toLowerCase();
-      if (currentProfile && creatorPosts.has(event.data.post.shortcode)) cacheResolved(event.data.post);
-      if (viewedPost?.shortcode === event.data.post.shortcode) {
-        viewedPost = viewedPostArticle ? mergeFeedAuthors(event.data.post, viewedPostArticle) : event.data.post;
+        resolvedPost.author?.username?.toLowerCase() === String(creatorKey).toLowerCase();
+      if (currentProfile && resolvedPost.shortcode && creatorPosts.has(resolvedPost.shortcode)) cacheResolved(resolvedPost);
+      if (viewedPost?.shortcode && resolvedPost.shortcode === viewedPost.shortcode) {
+        const resolved = { ...resolvedPost, views: resolvedPost.views ?? viewedPost.views, likes: resolvedPost.likes ?? viewedPost.likes, comments: resolvedPost.comments ?? viewedPost.comments };
+        viewedPost = viewedPostArticle ? mergeFeedAuthors(resolved, viewedPostArticle) : resolved;
         cacheResolved(viewedPost);
       }
-      const currentRoute = Model.routeFromUrl(location.href);
-      if (currentRoute.shortcode === event.data.post.shortcode) snapshot.post = event.data.post;
-      if (currentProfile || viewedPost?.shortcode === event.data.post.shortcode || snapshot.post?.shortcode === event.data.post.shortcode) renderView();
+      if (postMatchesRoute(resolvedPost, currentRoute)) {
+        snapshot.post = resolvedPost;
+        if (snapshot.reason === 'identityMismatch' || snapshot.reason === 'unrecognized') snapshot.reason = '';
+      }
+      if (currentProfile || viewedPost?.shortcode === resolvedPost.shortcode || snapshot.post?.shortcode === resolvedPost.shortcode) renderView();
     }
   });
   window.addEventListener('popstate', () => {
@@ -1820,13 +2804,6 @@
   loadPrefs().then(() => {
     syncFloatingEntry();
   }).catch(() => {});
-  shell.settings?.ready?.then(() => {
-    const current = shell.settings.current();
-    const template = String(current?.filenameTemplate || '').trim();
-    if (!template || template === '{author} - {title}') {
-      shell.settings.save(DEFAULT_PREFS.filenameTemplate).catch(() => {});
-    }
-  });
   window.postMessage({ source: CONTENT_SOURCE, type: 'GET_SNAPSHOT' }, location.origin);
 
   const fabPanel = document.getElementById('instagram-dl-panel');
@@ -1843,6 +2820,8 @@
     const FAB_SIZE = 64;
     const FAB_MARGIN = 8;
     const FAB_POS_KEY = 'instagram-dl-fab-pos-v1';
+    let customFabPosition = false;
+    const defaultFabPos = () => clampFabPos(window.innerWidth - FAB_SIZE - 24, window.innerHeight - FAB_SIZE - 120);
 
     function clampFabPos(left, top) {
       const maxL = Math.max(FAB_MARGIN, window.innerWidth - FAB_SIZE - FAB_MARGIN);
@@ -1859,6 +2838,7 @@
       fabPanel.style.top = pos.top + 'px';
       fabPanel.style.right = 'auto';
       fabPanel.style.bottom = 'auto';
+      scheduleFeedPosition();
       return pos;
     }
 
@@ -1872,6 +2852,7 @@
         toggleBtn.classList.add('dragging');
       }
       if (dragMoved) {
+        customFabPosition = true;
         event.preventDefault();
         applyFabPos(dragPanelLeft + dx, dragPanelTop + dy);
       }
@@ -1895,10 +2876,24 @@
     }
 
     toggleBtn.addEventListener('click', (event) => {
-      if (!toggleDragged) return;
+      if (!toggleDragged) {
+        if (shell.panel?.isOpen?.()) return;
+        activeMode = snapshot.kind === 'profile' ? 'creator' : 'current';
+        viewedPost = null;
+        viewedPostArticle = null;
+        viewedPostToken += 1;
+        viewedPostLoading = false;
+        window.postMessage({ source: CONTENT_SOURCE, type: 'GET_SNAPSHOT' }, location.origin);
+        setTimeout(() => { renderView(); positionFeedPanel(); }, 0);
+        return;
+      }
       event.preventDefault();
-      event.stopPropagation();
+      event.stopImmediatePropagation();
     }, true);
+    new MutationObserver(() => {
+      syncFloatingEntry();
+      scheduleFeedPosition();
+    }).observe(toggleBtn, { attributes: true, attributeFilter: ['aria-expanded'] });
     toggleBtn.addEventListener('pointerdown', (event) => {
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       dragActive = true;
@@ -1922,19 +2917,31 @@
     });
     toggleBtn.addEventListener('dragstart', (event) => event.preventDefault());
 
+    const defaultPos = defaultFabPos();
+    applyFabPos(defaultPos.left, defaultPos.top);
     DownloaderKit.runtime.storageGet([FAB_POS_KEY], EXT).then((data) => {
       const pos = data?.[FAB_POS_KEY];
-      if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) applyFabPos(pos.left, pos.top);
+      if (pos && Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+        customFabPosition = true;
+        applyFabPos(pos.left, pos.top);
+      }
     }).catch(() => {});
 
     let fabResizeTimer = 0;
     window.addEventListener('resize', () => {
       clearTimeout(fabResizeTimer);
       fabResizeTimer = setTimeout(() => {
+        if (!customFabPosition) {
+          const pos = defaultFabPos();
+          applyFabPos(pos.left, pos.top);
+          scheduleFeedPosition();
+          return;
+        }
         const left = parseFloat(fabPanel.style.left);
         const top = parseFloat(fabPanel.style.top);
         if (!Number.isFinite(left) || !Number.isFinite(top)) return;
         const pos = applyFabPos(left, top);
+        scheduleFeedPosition();
         DownloaderKit.runtime.storageSet({ [FAB_POS_KEY]: pos }, EXT).catch(() => {});
       }, 100);
     });

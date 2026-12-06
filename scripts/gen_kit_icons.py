@@ -57,11 +57,30 @@ def resize_icon(source: Image.Image, size: int) -> Image.Image:
     return source.resize((size, size), Image.Resampling.LANCZOS)
 
 
+def flatten_white_glyphs(image: Image.Image) -> Image.Image:
+    """Turn glossy pink-white glyph fills into solid white."""
+    img = image.convert("RGBA")
+    pixels = img.load()
+    width, height = img.size
+    for y in range(height):
+        for x in range(width):
+            red, green, blue, alpha = pixels[x, y]
+            if alpha < 16:
+                continue
+            brightest = max(red, green, blue)
+            spread = brightest - min(red, green, blue)
+            if brightest >= 198 and spread <= 96:
+                pixels[x, y] = (255, 255, 255, alpha)
+    return img
+
+
 def main() -> None:
     if not SOURCE.exists():
         raise SystemExit("Missing " + str(SOURCE))
     OUT.mkdir(parents=True, exist_ok=True)
-    source = crop_opaque(knockout_corner_background(Image.open(SOURCE)))
+    flat = flatten_white_glyphs(Image.open(SOURCE))
+    flat.save(SOURCE, "PNG", optimize=True)
+    source = crop_opaque(knockout_corner_background(flat))
     for size in SIZES:
         icon = resize_icon(source, size)
         path = OUT / ("icon%d.png" % size)

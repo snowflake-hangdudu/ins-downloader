@@ -5,14 +5,19 @@
 
 /* Keep clear of Instagram’s right-side messages chip. */
 #instagram-dl-panel.dl-kit-panel {
+  width: 64px;
+  height: 64px;
   right: 28px;
   bottom: 180px;
 }
 
 #instagram-dl-toggle {
+  width: 64px;
+  height: 64px;
   padding: 0;
   border: 0;
   background: transparent;
+  color: var(--text-primary);
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
   cursor: grab;
   touch-action: none;
@@ -38,6 +43,9 @@
   -webkit-user-drag: none;
   user-drag: none;
 }
+
+#instagram-dl-toggle .ig-dl-entry-label { max-width: 100%; font: 600 11px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; text-align: center; }
+#instagram-dl-toggle:focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
 
 #instagram-dl-panel .dl-kit-header-icon {
   border-radius: 7px;
@@ -66,10 +74,10 @@ article > .ig-dl-post-entry {
   flex-shrink: 0;
   margin: 0;
   padding: 0 14px;
-  border: 1px solid #e44783;
+  border: 1px solid var(--ig-entry-border, #e44783);
   border-radius: 999px;
-  background: #fff;
-  color: #a62476;
+  background: var(--ig-entry-surface, #fff) !important;
+  color: var(--ig-entry-text, #a62476) !important;
   font: 600 12px/1.3 system-ui, sans-serif;
   text-decoration: none;
   box-shadow: 0 3px 12px rgba(103, 30, 86, .12);
@@ -77,8 +85,8 @@ article > .ig-dl-post-entry {
 
 article > .ig-dl-post-entry:hover,
 article > .ig-dl-post-entry:focus-visible {
-  background: #fff1f8;
-  color: #891b65;
+  background: var(--ig-entry-hover, #fff1f8) !important;
+  color: var(--ig-entry-text, #891b65) !important;
   outline: 2px solid transparent;
 }
 
@@ -150,7 +158,7 @@ article > .ig-dl-post-entry:focus-visible {
 }
 
 #instagram-dl-root .ig-dl-mode-tabs button.active {
-  box-shadow: inset 0 0 0 1px var(--brand), 0 3px 10px rgba(180, 42, 126, .08);
+  box-shadow: none;
 }
 
 #instagram-dl-root .ig-dl-creator-body {
@@ -167,7 +175,7 @@ article > .ig-dl-post-entry:focus-visible {
 }
 
 #instagram-dl-root .ig-creator-main {
-  grid-template-columns: 42px minmax(0, 1fr);
+  grid-template-columns: 42px minmax(0, 1fr) auto;
 }
 
 #instagram-dl-root .ig-creator-avatar {
@@ -197,8 +205,32 @@ article > .ig-dl-post-entry:focus-visible {
 
 #instagram-dl-root .ig-creator-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+#instagram-dl-root .ig-creator-filters {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 10px 0 8px;
+}
+
+#instagram-dl-root .ig-filter-select,
+#instagram-dl-root .ig-filter-search {
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+#instagram-dl-root .ig-filter-search {
+  grid-column: 1 / -1;
 }
 
 #instagram-dl-root .ig-creator-actions .ig-scan-primary {
@@ -752,7 +784,7 @@ article > .ig-dl-post-entry:focus-visible {
 .dl-kit .ig-dl-progress-sub {
   margin: -2px 0 8px;
   overflow: hidden;
-  color: #747c89;
+  color: var(--text-muted);
   font-size: 11px;
   line-height: 16px;
   text-overflow: ellipsis;
@@ -763,7 +795,7 @@ article > .ig-dl-post-entry:focus-visible {
   height: 4px;
   overflow: hidden;
   border-radius: 999px;
-  background: #e4e7ec;
+  background: var(--surface-strong);
 }
 
 .dl-kit .ig-dl-progress-bar {
@@ -813,9 +845,9 @@ article > .ig-dl-post-entry:focus-visible {
   flex: 1;
   min-height: 32px;
   padding: 7px 10px;
-  border: 1px solid #e4e7ec;
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: #fff;
+  background: var(--surface);
   color: var(--text-primary);
   font: inherit;
   font-size: 12px;
@@ -924,8 +956,8 @@ article > .ig-dl-post-entry:focus-visible {
   flex-direction: column;
   height: min(620px, calc(100vh - 160px));
   height: min(620px, calc(100dvh - 160px));
-  min-height: min(620px, calc(100vh - 160px));
-  min-height: min(620px, calc(100dvh - 160px));
+  /* Positioning caps the panel to the space beside its anchor. */
+  min-height: 0;
   max-height: min(620px, calc(100vh - 160px));
   max-height: min(620px, calc(100dvh - 160px));
 }
@@ -944,6 +976,22 @@ article > .ig-dl-post-entry:focus-visible {
 #instagram-dl-menu .dl-kit-body {
   display: flex;
   flex-direction: column;
+}
+
+#instagram-dl-menu[data-layout="compact"] .ig-dl-mode-tabs {
+  padding-bottom: 8px;
+}
+
+#instagram-dl-root #instagram-dl-menu[data-layout="compact"] .ig-dl-mode-tabs button {
+  min-height: 32px;
+}
+
+#instagram-dl-root #instagram-dl-menu[data-layout="compact"] .ig-dl-current-body {
+  gap: 6px;
+}
+
+#instagram-dl-root #instagram-dl-menu[data-layout="compact"] .ig-media-item {
+  min-height: 48px;
 }
 
 #instagram-dl-menu .dl-kit-home {
@@ -1816,8 +1864,8 @@ article > .ig-dl-post-entry:focus-visible {
   height: 44px;
   min-height: 44px;
   padding: 0 8px;
-  background: #fff;
-  border-top: 1px solid #eef0f3;
+  background: var(--surface);
+  border-top: 1px solid var(--border-soft);
 }
 
 #instagram-dl-menu .dl-kit-footer.is-actions .dl-kit-footer-links {
@@ -1837,7 +1885,7 @@ article > .ig-dl-post-entry:focus-visible {
   border: 0;
   border-radius: 6px;
   background: transparent;
-  color: #61666d;
+  color: var(--text-secondary);
   font: inherit;
   font-size: 11px;
   font-weight: 400;
@@ -1882,9 +1930,76 @@ article > .ig-dl-post-entry:focus-visible {
   font-size: 12px;
 }
 
+.dl-kit .ig-dl-settings-support-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.dl-kit .ig-dl-settings-support-label {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.dl-kit .ig-dl-settings-support-email {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+.dl-kit .ig-dl-settings-rating-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dl-kit .ig-dl-settings-support-action {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.dl-kit .ig-dl-settings-support-action:hover { border-color: var(--brand); }
+.dl-kit .ig-dl-settings-support-action:disabled { opacity: .6; cursor: default; }
+.dl-kit .ig-dl-settings-support-action:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
 .dl-kit .ig-dl-settings-row > span:first-child {
+  flex: 1 1 0;
+  min-width: 0;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+
+.dl-kit .ig-dl-settings-location > span {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+
+.dl-kit .ig-dl-settings-location > button {
+  width: 210px;
+  max-width: 66%;
+  flex: 0 1 210px;
+  justify-content: space-between;
 }
 
 .dl-kit .ig-dl-settings-theme-control {
@@ -1905,6 +2020,7 @@ article > .ig-dl-post-entry:focus-visible {
   width: 210px;
   max-width: 66%;
   flex: 0 1 210px;
+  min-width: 0;
 }
 
 .dl-kit .ig-dl-settings-theme-trigger,
@@ -2218,6 +2334,20 @@ article > .ig-dl-post-entry:focus-visible {
   line-height: 1.4;
 }
 
+#instagram-dl-root .ig-download-guide,
+#instagram-dl-root .ig-recovery-hint {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#instagram-dl-root .ig-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 #instagram-dl-root .ig-creator-summary {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
@@ -2379,5 +2509,141 @@ article > .ig-dl-post-entry > svg { flex: 0 0 16px; display: block; }
 .ig-dl-video-author { display: flex; flex-wrap: wrap; gap: 4px 8px; }
 
 
-.ig-dl-ad-setting { display: flex; align-items: center; gap: 8px; padding-top: 16px; margin-top: 12px; border-top: 1px solid var(--dl-border, #e2e5ed); cursor: pointer; }
-.ig-dl-ad-setting input { accent-color: #db2777; width: 16px; height: 16px; }
+.dl-kit .ig-dl-ad-setting {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.dl-kit .ig-dl-ad-setting input {
+  appearance: auto;
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--brand);
+  cursor: pointer;
+}
+.dl-kit .ig-dl-ad-setting-text { display: grid; gap: 5px; min-width: 0; }
+.dl-kit .ig-dl-ad-setting-title { color: var(--text-primary); font-size: 12px; line-height: 1.5; }
+.dl-kit .ig-dl-ad-setting-hint { color: var(--text-secondary); font-size: 11px; line-height: 1.65; overflow-wrap: anywhere; }
+.dl-kit .ig-dl-ad-setting:focus-within { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+/* Keep the carousel action outside the only scrollable section. */
+#instagram-dl-root .ig-dl-current-body.has-selection-actions {
+  overflow: hidden;
+}
+#instagram-dl-root .has-selection-actions > :not(.ig-media-grid) {
+  flex-shrink: 0;
+}
+#instagram-dl-root .has-selection-actions > .ig-media-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  margin-bottom: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+#instagram-dl-root .ig-carousel-toolbar {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+}
+#instagram-dl-root .ig-carousel-toolbar .ig-clear-selection {
+  background: transparent;
+}
+#instagram-dl-root .ig-carousel-toolbar .ig-clear-selection:disabled {
+  opacity: .5;
+}
+#instagram-dl-root .ig-dl-selection-actions {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+#instagram-dl-root .ig-media-item {
+  flex: 0 0 auto;
+  min-height: 58px;
+}
+#instagram-dl-root .ig-dl-selection-count {
+  flex: 0 0 auto;
+  min-height: 20px;
+  line-height: 20px;
+  overflow: visible;
+  margin: 0;
+}
+
+/* Keep header text legible across both light and dark themes. */
+#instagram-dl-root .dl-kit-header {
+  background: var(--surface);
+  color: var(--text-primary);
+  border-bottom-color: var(--border);
+}
+
+/* Compact, clearly separated filename tokens. */
+#instagram-dl-root .ig-dl-settings-chips { gap: 5px; margin: 4px 0 2px; }
+#instagram-dl-root .ig-dl-settings-chip {
+  min-height: 26px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+#instagram-dl-root .ig-dl-settings-chip:hover,
+#instagram-dl-root .ig-dl-settings-chip:focus-visible { border-color: var(--brand); background: var(--brand-soft); }
+.dl-kit .ig-related-list {
+  display: grid;
+  gap: 8px;
+}
+.dl-kit .ig-related-item {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--dl-bg, var(--surface));
+  color: var(--text-primary);
+}
+.dl-kit .ig-related-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 10px;
+}
+.dl-kit .ig-related-description {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.dl-kit .ig-related-item > a,
+.dl-kit .ig-related-item > .ig-muted {
+  grid-column: 3;
+  justify-self: end;
+  max-width: 8rem;
+  text-align: center;
+}
+.dl-kit .ig-related-item a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 9px;
+  text-decoration: none;
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  border-color: var(--border);
+}
+
+.dl-kit .dl-kit-page-title[hidden] {
+  display: none;
+}

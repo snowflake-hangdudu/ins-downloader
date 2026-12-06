@@ -138,7 +138,8 @@
     rating.className = 'dl-kit-store-rating hidden';
     rating.id = idPrefix + '-store-rating';
     rating.setAttribute('role', 'note');
-    dom.appendTextElement(rating, 'div', 'dl-kit-store-rating-title', t('ratingTitle'));
+    const ratingTitle = dom.appendTextElement(rating, 'div', 'dl-kit-store-rating-title', t('ratingTitle'));
+    ratingTitle.dataset.i18n = 'ratingTitle';
     const ratingText = dom.appendTextElement(rating, 'div', 'dl-kit-store-rating-text', t('ratingPrompt', { store: '' }).replace(/\s{2,}/g, ' '));
     const ratingPrimary = doc.createElement('button');
     ratingPrimary.type = 'button';
@@ -151,11 +152,13 @@
     ratingLater.type = 'button';
     ratingLater.className = 'dl-kit-store-rating-ghost';
     ratingLater.dataset.action = 'later';
+    ratingLater.dataset.i18n = 'ratingLater';
     ratingLater.textContent = t('ratingLater');
     const ratingNever = doc.createElement('button');
     ratingNever.type = 'button';
     ratingNever.className = 'dl-kit-store-rating-ghost';
     ratingNever.dataset.action = 'never';
+    ratingNever.dataset.i18n = 'ratingNever';
     ratingNever.textContent = t('ratingNever');
     ratingActions.append(ratingLater, ratingNever);
     rating.append(ratingPrimary, ratingActions);
@@ -186,6 +189,7 @@
       text.textContent = label;
       if (key === 'notice') text.dataset.i18n = 'notice';
       if (key === 'settings') text.dataset.i18n = 'settings';
+      if (key === 'related') text.dataset.i18n = 'relatedExtensions';
       btn.appendChild(text);
       return btn;
     }
@@ -231,6 +235,7 @@
         links.append(footerAction('notice', footer.noticeLabel || t('notice'), ICONS.notice));
       }
       if (footer.showSettings !== false) links.append(settingsLink);
+      if (footer.showRelated) links.append(footerAction('related', t('relatedExtensions'), ICONS.notice));
       if (footer.showHelpLinks === true) {
         links.append(externalLink(footer.faqUrl, footer.faqLabel || t('faq')));
         links.append(externalLink(footer.privacyUrl, footer.privacyLabel || t('privacy')));
@@ -299,6 +304,7 @@
     function openSheet(key, item) {
       const data = item || {};
       pageTitle.textContent = data.title || (key === 'coop' ? t('coopTitle') : t('notice'));
+      pageTitle.hidden = key === 'related';
       if (data.subtitle) {
         pageDate.textContent = data.subtitle;
         pageDate.hidden = false;
@@ -384,13 +390,23 @@
       });
     }
 
+    let ratingState = { visible: false };
     function setRating(state) {
-      const next = state || {};
+      const next = ratingState = { ...ratingState, ...(state || {}) };
+      ratingTitle.textContent = t('ratingTitle');
+      ratingLater.textContent = t('ratingLater');
+      ratingNever.textContent = t('ratingNever');
       const label = next.storeLabel || 'Edge';
       ratingText.textContent = t('ratingPrompt', { store: label });
       ratingPrimary.textContent = t('ratingGo', { store: label });
       rating.classList.toggle('hidden', !next.visible);
     }
+
+    const i18n = globalThis.DownloaderKit?.i18n;
+    let destroyed = false;
+    const refreshRatingLanguage = () => { if (!destroyed) setRating(ratingState); };
+    const unsubscribeRatingLanguage = i18n?.onChange?.(refreshRatingLanguage);
+    i18n?.ready?.then(refreshRatingLanguage).catch(() => {});
 
     fab.addEventListener('click', toggle);
     close.addEventListener('click', hide);
@@ -432,7 +448,7 @@
       setSheetEnabled,
       setRating,
       openThemeSettings,
-      destroy: () => { doc.removeEventListener('keydown', onKeydown); rootEl.remove(); }
+      destroy: () => { destroyed = true; unsubscribeRatingLanguage?.(); doc.removeEventListener('keydown', onKeydown); rootEl.remove(); }
     };
   }
 

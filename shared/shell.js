@@ -10,8 +10,8 @@
     const runtime = kit.runtime;
     const version = opts.version || runtime.getVersion();
     const api = runtime.getApi();
-    const defaults = kit.remote.mergeRemoteContent({}, opts.defaults);
-    let remoteContent = defaults;
+    const defaults = kit.localConfig.mergeLocalContent({}, opts.defaults);
+    const localContent = defaults;
     let currentSheet = '';
     let destroyed = false;
     const settings = kit.settings?.create({ storageKey: opts.settingsKey || (opts.idPrefix || 'downloadKit') + 'Settings_v1' });
@@ -41,9 +41,10 @@
           if (typeof opts.onFillSettings === 'function') opts.onFillSettings(body);
           else fillSettings(body);
         }
+        else if (key === 'related') opts.onFillRelated?.(body);
         else if (key === 'tasks') fillTasks(body);
         else if (key === 'diagnostics') fillDiagnostics(body);
-        else if (key === 'notice') kit.notice.fillNoticeBody(body, data, { coop: remoteContent.coop });
+        else if (key === 'notice') kit.notice.fillNoticeBody(body, data, { coop: localContent.coop });
         else kit.dom.fillTextLines(body, data.body || t('emptyContent'));
       },
       onFeedback: opts.onFeedback,
@@ -62,35 +63,24 @@
     const rating = kit.rating.createController({
       runtime,
       storageKey: opts.ratingKey || 'downloadKitStoreRating',
-      getRating: () => remoteContent.rating,
+      getRating: () => localContent.rating,
       getVersion: () => version,
       onVisible(visible, storeLabel) {
         panel.setRating({ visible, storeLabel });
       }
     });
 
-    async function loadRemote() {
-      try {
-        remoteContent = await kit.remote.loadRemoteContent({
-          runtime,
-          configUrl: opts.configUrl,
-          messageType: opts.messageType,
-          cacheKey: opts.cacheKey || 'downloadKitRemoteContent',
-          defaults
-        });
-      } catch (_) {
-        remoteContent = defaults;
-      }
-      if (!destroyed) applyRemoteButtons();
-      return remoteContent;
+    async function getLocalConfig() {
+      if (!destroyed) applyLocalButtons();
+      return defaults;
     }
 
-    function applyRemoteButtons() {
+    function applyLocalButtons() {
       panel.setSheetEnabled('notice', false);
       if (opts.footer?.showNotice !== false) {
-        panel.setSheetEnabled('notice', remoteContent.notice?.enabled !== false);
+        panel.setSheetEnabled('notice', localContent.notice?.enabled !== false);
       }
-      panel.setSheetEnabled('coop', remoteContent.coop?.enabled !== false);
+      panel.setSheetEnabled('coop', localContent.coop?.enabled !== false);
       if (!rating.enabled()) panel.setRating({ visible: false });
     }
 
@@ -103,17 +93,18 @@
       if (key === 'notice' && opts.footer?.showNotice === false) return;
       currentSheet = key;
       if (key === 'settings') {
-        panel.openSheet(key, { title: t('settings'), subtitle: t('settingsHint') });
+        panel.openSheet(key, { title: t('settings') });
+        return;
+      }
+      if (key === 'related') {
+        panel.openSheet(key, { title: t('relatedExtensions') });
         return;
       }
       if (['tasks', 'diagnostics'].includes(key)) {
         panel.openSheet(key, { title: { tasks: t('tasksCenter'), diagnostics: t('diagnostics') }[key] });
         return;
       }
-      panel.openSheet(key, remoteContent[key] || defaults[key]);
-      loadRemote().then((data) => {
-        if (!destroyed && currentSheet === key) panel.openSheet(key, data[key] || defaults[key]);
-      });
+      panel.openSheet(key, localContent[key] || defaults[key]);
     }
 
     function element(body, tag, text, className = '') {
@@ -173,7 +164,6 @@
     }
     function fillDiagnostics(body) {
       element(body, 'p', t('extVersion', { version }), 'dl-kit-settings-hint');
-      element(body, 'p', remoteContent === defaults ? t('remoteCopyBuiltin') : t('remoteCopyLoaded'), 'dl-kit-settings-hint');
       element(body, 'p', t('currentTheme', { theme: themeController?.current?.() || 'default' }), 'dl-kit-settings-hint');
       if (opts.diagnostics) Promise.resolve().then(() => opts.diagnostics()).then(text => {
         if (!destroyed && currentSheet === 'diagnostics') element(body, 'pre', typeof text === 'string' ? text : JSON.stringify(text, null, 2), 'dl-kit-settings-preview');
@@ -195,7 +185,7 @@
     };
     api.runtime.onMessage.addListener(onMessage);
 
-    loadRemote();
+    getLocalConfig();
 
     return {
       panel,
@@ -204,7 +194,7 @@
       rating,
       settings,
       theme: themeController,
-      loadRemote,
+      getLocalConfig,
       noteSuccess: () => rating.noteSuccess(),
       open: () => panel.open(),
       hide: () => panel.hide(),

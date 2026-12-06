@@ -1,5 +1,5 @@
 if (typeof importScripts === 'function') {
-  importScripts('shared/runtime.js', 'shared/i18n.js', 'shared/remote-content.js', 'shared/config-handler.js');
+  importScripts('shared/runtime.js', 'shared/i18n.js', 'shared/local-config.js', 'shared/settings.js', 'shared/zip-store.js');
 }
 
 // The queue is deliberately self-contained: service workers can stop at any time,
@@ -8,13 +8,54 @@ const EXT = DownloaderKit.runtime.getApi();
 const TASKS_KEY = 'instagram-dl-tasks-v1';
 const HISTORY_KEY = 'instagram-dl-history-v1';
 const SETTINGS_KEY = 'instagram-dl-settings-v1';
-const CONFIG_URL = 'http://124.222.62.190:8081/api/config/ins';
-const CONFIG_MESSAGE = 'INSTAGRAM_DL_FETCH_JSON';
 const ACTIVE = new Set(['resolving', 'waiting', 'downloading', 'paused']);
 const FINISHED = new Set(['completed', 'failed', 'cancelled']);
-let work = Promise.resolve();
+let stateWork = Promise.resolve();
 let scheduling = false;
+let scheduleQueued = false;
+function withState(task) {
+  const next = stateWork.then(task, task);
+  stateWork = next.catch(() => {});
+  return next;
+}
+function serial(task) {
+  return withState(task);
+}
 const pageInfoByTab = new Map();
+const requestedFilenames = new Map();
+function downloadRequestUrl(value) {
+  const url = new URL(value);
+  url.hash = `instagram-dl-${crypto.randomUUID()}`;
+  return url.href;
+}
+function rememberRequestedFilename(url, filename) {
+  const cutoff = Date.now() - 60000;
+  for (const [key, entry] of requestedFilenames) if (entry.at < cutoff) requestedFilenames.delete(key);
+  requestedFilenames.set(url, { filename, at: Date.now() });
+}
+function sameDownloadResource(a, b) {
+  try { const url = new URL(a); url.hash = ''; return url.href === String(b || '').replace(/#.*/, ''); } catch (_) { return String(a || '').replace(/#.*/, '') === String(b || '').replace(/#.*/, ''); }
+}
+
+// Preserve the configured filename when the browser receives a CDN suggestion.
+EXT.downloads.onDeterminingFilename?.addListener((item, suggest) => {
+  if (item.byExtensionId && item.byExtensionId !== EXT.runtime.id) { suggest(); return; }
+  const pendingUrl = requestedFilenames.has(item.url) ? item.url : item.finalUrl;
+  const pending = requestedFilenames.get(pendingUrl);
+  if (pending && Date.now() - pending.at < 60000) {
+    requestedFilenames.delete(pendingUrl);
+    suggest({ filename: pending.filename, conflictAction: 'uniquify' });
+    return;
+  }
+  // Ordinary browser downloads have no extension owner. Only an exact match
+  // to the unique request URL above can substitute for missing ownership.
+  if (item.byExtensionId !== EXT.runtime.id) { suggest(); return; }
+  stored().then((state) => {
+    const task = state.tasks.find((task) => task.status === 'downloading' && task.downloadId === item.id);
+    suggest(task ? { filename: safeFilename(task.filename, task), conflictAction: 'uniquify' } : undefined);
+  }).catch(() => suggest());
+  return true;
+});
 
 // IndexedDB belongs to the extension origin, independent of Instagram page storage.
 let resourceDbPromise;
@@ -31,24 +72,152 @@ function resourceDb() {
   });
   return resourceDbPromise;
 }
-async function resourceCacheRead(codes) {
+
+let downloadIndexDbPromise;
+function downloadIndexDb() {
+  if (!downloadIndexDbPromise) downloadIndexDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open('instagram-download-index', 1);
+    request.onupgradeneeded = () => {
+      const store = request.result.createObjectStore('entries', { keyPath: 'id' });
+      store.createIndex('scopeKey', 'scopeKey');
+      store.createIndex('mediaKey', 'mediaKey');
+      store.createIndex('updatedAt', 'updatedAt');
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => { downloadIndexDbPromise = null; reject(request.error); };
+  });
+  return downloadIndexDbPromise;
+}
+
+function indexEntryId(scopeKey, mediaKey) {
+  return String(scopeKey || '') + '\0' + String(mediaKey || '');
+}
+
+async function downloadIndexPut(entry) {
+  const scopeKey = text(entry?.scopeKey, 80);
+  const mediaKey = text(entry?.mediaKey || entry?.downloadKey, 220);
+  if (!scopeKey || !mediaKey) return { ok: false };
+  const db = await downloadIndexDb();
+  const record = {
+    id: indexEntryId(scopeKey, mediaKey),
+    scopeKey,
+    mediaKey,
+    shortcode: text(entry?.shortcode, 80),
+    postKey: text(entry?.postKey || entry?.shortcode || entry?.postId, 160),
+    filename: text(entry?.filename, 260),
+    firstCompletedAt: Number(entry?.firstCompletedAt) || now(),
+    updatedAt: now()
+  };
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('entries', 'readwrite');
+    const store = tx.objectStore('entries');
+    const existing = store.get(record.id);
+    existing.onsuccess = () => {
+      const prev = existing.result;
+      if (prev?.firstCompletedAt) record.firstCompletedAt = prev.firstCompletedAt;
+      store.put(record);
+    };
+    tx.oncomplete = () => resolve({ ok: true });
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function downloadIndexHas(keys, scopeKey) {
+  const scope = text(scopeKey, 80);
+  if (!scope) return { ok: true, keys: [] };
+  const wanted = [...new Set((Array.isArray(keys) ? keys : []).map((key) => text(key, 220)).filter(Boolean))].slice(0, 500);
+  if (!wanted.length) return { ok: true, keys: [] };
+  const db = await downloadIndexDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('entries', 'readonly');
+    const store = tx.objectStore('entries');
+    const found = [];
+    wanted.forEach((mediaKey) => {
+      const request = store.get(indexEntryId(scope, mediaKey));
+      request.onsuccess = () => { if (request.result) found.push(mediaKey); };
+    });
+    tx.oncomplete = () => resolve({ ok: true, keys: found });
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function downloadIndexReset(scopeKey) {
+  const scope = text(scopeKey, 80);
+  const db = await downloadIndexDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('entries', 'readwrite');
+    const store = tx.objectStore('entries');
+    let removed = 0;
+    if (!scope) {
+      const clear = store.clear();
+      clear.onsuccess = () => { removed = -1; };
+    } else {
+      const request = store.index('scopeKey').openCursor(IDBKeyRange.only(scope));
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        removed += 1;
+        cursor.delete();
+        cursor.continue();
+      };
+    }
+    tx.oncomplete = () => resolve({ ok: true, removed });
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function rememberCompletedIndex(task) {
+  const scopeKey = text(task?.scopeKey, 80) || 'legacy';
+  const mediaKey = text(task?.downloadKey, 220) || downloadKeyOf(task);
+  if (!mediaKey) return;
+  await downloadIndexPut({
+    scopeKey,
+    mediaKey,
+    shortcode: task.shortcode,
+    postKey: task.shortcode || task.postId,
+    filename: task.filename
+  }).catch(() => {});
+}
+async function clearResourceCache() {
   const db = await resourceDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['posts', 'meta'], 'readwrite');
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error || new Error('Resource cache clear aborted'));
+    tx.objectStore('posts').clear();
+    tx.objectStore('meta').clear();
+  });
+}
+function scopedCachePost(entry, scopeKey) {
+  if (!entry?.post) return null;
+  const version = Number(entry.post.cacheVersion) || 0;
+  if (version < 4) return null;
+  if (!scopeKey || entry.post.scopeKey !== scopeKey) return null;
+  if (Date.now() - entry.savedAt >= 30 * 86400000) return null;
+  return entry.post;
+}
+async function resourceCacheRead(codes, scopeKey) {
+  const db = await resourceDb();
+  const scope = String(scopeKey || '');
   return new Promise((resolve, reject) => {
     const tx = db.transaction('posts', 'readonly');
     const posts = [];
     [...new Set(codes)].slice(0, 300).forEach((code) => {
       const request = tx.objectStore('posts').get(code);
       request.onsuccess = () => {
-        const entry = request.result;
-        if (entry && entry.post?.cacheVersion === 3 && Date.now() - entry.savedAt < 30 * 86400000) posts.push(entry.post);
+        const post = scopedCachePost(request.result, scope);
+        if (post) posts.push(post);
       };
     });
     tx.oncomplete = () => resolve({ ok: true, posts });
     tx.onerror = () => reject(tx.error);
   });
 }
-async function resourceCacheWrite(post) {
+async function resourceCacheWrite(post, scopeKey) {
   if (!/^[a-zA-Z0-9_-]{3,40}$/.test(post?.shortcode || '')) return { ok: false };
+  const scope = String(scopeKey || post?.scopeKey || '');
+  if (!scope || post?.scopeKey !== scope) return { ok: false };
+  if (Number(post.cacheVersion) < 4) return { ok: false };
   const bytes = new TextEncoder().encode(JSON.stringify(post)).length;
   if (bytes > 256 * 1024) return { ok: false };
   const db = await resourceDb();
@@ -63,7 +232,7 @@ async function resourceCacheWrite(post) {
         const totals = totalsRequest.result || { count: 0, bytes: 0 };
         totals.count += oldRequest.result ? 0 : 1;
         totals.bytes += bytes - (oldRequest.result?.bytes || 0);
-        store.put({ shortcode: post.shortcode, post, bytes, savedAt: Date.now() });
+        store.put({ shortcode: post.shortcode, post, bytes, savedAt: Date.now(), scopeKey: scope });
         const cursorRequest = store.index('savedAt').openCursor();
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
@@ -88,9 +257,12 @@ function rememberPageInfo(tabId, url, info) {
 }
 
 EXT.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message?.type === 'INSTAGRAM_DL_CACHE_READ' || message?.type === 'INSTAGRAM_DL_CACHE_WRITE') {
+  if (message?.type === 'INSTAGRAM_DL_CACHE_READ' || message?.type === 'INSTAGRAM_DL_CACHE_WRITE' || message?.type === 'INSTAGRAM_DL_CACHE_CLEAR_SCOPE') {
     const operation = message.type === 'INSTAGRAM_DL_CACHE_READ'
-      ? resourceCacheRead(Array.isArray(message.codes) ? message.codes : []) : resourceCacheWrite(message.post);
+      ? resourceCacheRead(Array.isArray(message.codes) ? message.codes : [], message.scopeKey)
+      : message.type === 'INSTAGRAM_DL_CACHE_WRITE'
+        ? resourceCacheWrite(message.post, message.scopeKey)
+        : clearResourceCache();
     operation.then(respond, (error) => respond({ ok: false, error: String(error?.message || error) }));
     return true;
   }
@@ -148,19 +320,13 @@ async function resolvePostInTab(message) {
   }
 }
 
-DownloaderKit.attachConfigHandler(EXT, {
-  configUrl: CONFIG_URL,
-  messageType: CONFIG_MESSAGE
-});
-
-function serial(task) {
-  const next = work.then(task, task);
-  work = next.catch(() => {});
-  return next;
-}
-
 function requestSchedule() {
-  serial(schedule).catch(() => {});
+  if (scheduleQueued) return;
+  scheduleQueued = true;
+  Promise.resolve().then(async () => {
+    scheduleQueued = false;
+    try { await schedule(); } catch (_) {}
+  });
 }
 
 function now() { return Date.now(); }
@@ -188,35 +354,25 @@ function withExtension(name, ext) {
   return (base.slice(0, room) || 'instagram') + '.' + fileExt;
 }
 
+function sanitizePathSegment(value) {
+  const clean = String(value || '').replace(/[:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim().replace(/[. ]+$/g, '');
+  if (!clean || clean === '.' || clean === '..') return '';
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clean)) return '_' + clean;
+  return clean;
+}
+
 function safeFilename(value, task) {
   const ext = fileExtension(task);
   const fallback = `${text(task?.author || task?.creatorId, 80) || 'instagram'}-${text(task?.postId || task?.videoId, 120) || 'download'}.${ext}`;
-  const raw = text(value, 240);
+  const raw = text(value, 500);
   if (!raw) return fallback;
-  // Chrome accepts forward-slash relative folders. Validate every component so
-  // creatorFolders can keep `Instagram Downloads/<creator>/...` without allowing
-  // traversal or an empty path component.
-  const parts = raw.split(/[\\/]/);
-  if (!parts.length || parts.some((part) => {
-    const trimmed = part.trim();
-    return !trimmed || trimmed === '.' || trimmed === '..';
-  })) return fallback;
-  const clean = parts.map((part, index) => {
-    const piece = part.replace(/[:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim();
-    if (index !== parts.length - 1) return piece.replace(/[. ]+$/g, '').slice(0, 80);
-    return withExtension(piece, ext);
-  });
-  if (clean.some((part) => !part || part === '.' || part === '..')) return fallback;
-  let joined = clean.join('/');
-  if (joined.length > 220) {
-    const file = clean[clean.length - 1];
-    const fileExt = file.match(/\.([a-z0-9]{1,8})$/i)?.[1] || ext;
-    const prefix = clean.slice(0, -1).join('/');
-    const room = Math.max(1, 220 - (prefix ? prefix.length + 1 : 0) - fileExt.length - 1);
-    const base = file.slice(0, file.length - fileExt.length - 1).slice(0, room);
-    joined = (prefix ? prefix + '/' : '') + (base || 'instagram') + '.' + fileExt;
-  }
-  return joined || fallback;
+  if (/^[\\/]/.test(raw) || /^[a-zA-Z]:/.test(raw) || raw.includes('..')) return fallback;
+  const parts = raw.split(/[\\/]/).map((part) => sanitizePathSegment(part)).filter(Boolean);
+  if (!parts.length) return fallback;
+  const filePart = withExtension(parts.pop(), ext);
+  const dir = parts.join('/');
+  const full = dir ? (dir + '/' + filePart) : filePart;
+  return full.length > 240 ? filePart : full;
 }
 
 function allowedMediaUrl(value) {
@@ -243,8 +399,12 @@ function invalidCompletedMedia(task, item) {
   return Math.max(Number(item.bytesReceived) || 0, Number(item.totalBytes) || 0) < minBytes;
 }
 
+function probeResult(ok, kind, status) {
+  return { ok: ok === true, kind: kind || (ok ? 'success' : 'unknown'), status: Number(status) || 0 };
+}
+
 async function probeMediaAddress(task) {
-  if (!task.validateMedia || task.type !== 'video' || typeof fetch !== 'function') return true;
+  if (!task.validateMedia || task.type !== 'video' || typeof fetch !== 'function') return probeResult(true, 'success');
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), 10000) : null;
   try {
@@ -252,7 +412,19 @@ async function probeMediaAddress(task) {
       method: 'GET', headers: { Range: 'bytes=0-31' }, credentials: 'include', cache: 'no-store',
       ...(controller ? { signal: controller.signal } : {})
     });
-    if (!response.ok || /^(?:text\/|application\/(?:json|xml))/i.test(response.headers?.get('content-type') || '')) return false;
+    const status = Number(response.status) || 0;
+    if (status === 401) return probeResult(false, 'login_required', status);
+    if (status === 403) return probeResult(false, 'access_denied', status);
+    if (status === 429) return probeResult(false, 'rate_limited', status);
+    if (status === 404 || status === 410) return probeResult(false, 'expired', status);
+    if (!response.ok) {
+      if (status >= 500) return probeResult(false, 'network', status);
+      return probeResult(false, 'access_denied', status);
+    }
+    const contentType = response.headers?.get('content-type') || '';
+    if (/^(?:text\/|application\/(?:json|xml))/i.test(contentType)) {
+      return probeResult(false, 'invalid_media', status);
+    }
     let bytes;
     if (response.body?.getReader) {
       const reader = response.body.getReader();
@@ -272,10 +444,15 @@ async function probeMediaAddress(task) {
     } else {
       bytes = new Uint8Array(await response.arrayBuffer());
     }
-    return !!bytes && bytes.length >= 12 && String.fromCharCode(...bytes.slice(4, 8)) === 'ftyp';
+    if (!bytes || bytes.length < 12 || String.fromCharCode(...bytes.slice(4, 8)) !== 'ftyp') {
+      return probeResult(false, 'invalid_media', status);
+    }
+    return probeResult(true, 'success', status);
   } catch (error) {
-    debugLog('下载地址预检失败', String(error?.message || error));
-    return false;
+    const message = String(error?.message || error || '');
+    debugLog('下载地址预检失败', message);
+    if (/abort/i.test(message)) return probeResult(false, 'network', 0);
+    return probeResult(false, 'network', 0);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -292,7 +469,12 @@ async function stored() {
 
 async function save(values) {
   const update = {};
-  if (values.tasks) update[TASKS_KEY] = values.tasks;
+  if (values.tasks) {
+    const terminal = values.tasks.filter(task => FINISHED.has(task.status))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    const keep = new Set(terminal.slice(0, 500));
+    update[TASKS_KEY] = values.tasks.filter(task => !FINISHED.has(task.status) || keep.has(task));
+  }
   if (values.history) update[HISTORY_KEY] = values.history;
   await DownloaderKit.runtime.storageSet(update, EXT);
 }
@@ -332,23 +514,16 @@ async function syncActiveDownloads(state) {
     if (outcome === 'complete' && !invalidCompletedMedia(task, item)) {
       task.status = 'completed';
       task.progress = 100;
+      task.actualFilename = item.filename || task.actualFilename || task.filename || '';
       task.updatedAt = now();
       state.history = appendHistory(state.history, task, 'completed');
+      await rememberCompletedIndex(task);
+      await maybeEnqueueMetadata(state, task);
       terminal = true;
     } else if ((outcome === 'interrupted' || outcome === 'complete') && task.status === 'downloading') {
-      const failedId = task.downloadId;
-      const switched = item.error !== 'USER_CANCELED' && nextDownloadAddress(task);
-      if (switched) await discardFailedDownload(failedId);
-      else {
-        task.status = item.error === 'USER_CANCELED' ? 'cancelled' : 'failed';
-        task.error = item.error || await t('downloadInterrupted');
-        task.updatedAt = now();
-        if (task.status === 'failed') {
-          state.history = appendHistory(state.history, task, 'failed', task.error);
-          await discardFailedDownload(failedId);
-        }
-      }
-      terminal = true;
+      const result = await recoverFromNativeFailure(task, item, { invalidMedia: outcome === 'complete' });
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+      terminal = result.terminal || terminal;
     }
   }
   return terminal;
@@ -357,6 +532,7 @@ async function syncActiveDownloads(state) {
 function historyEntry(task, status, error) {
   return {
     id: task.id,
+    attemptId: task.attemptId || '',
     downloadId: task.downloadId || null,
     postId: task.postId || task.videoId || '',
     shortcode: task.shortcode || '',
@@ -376,8 +552,10 @@ function historyEntry(task, status, error) {
     quality: task.quality || '',
     width: Number(task.width) || 0,
     height: Number(task.height) || 0,
-    filename: task.filename || '',
+    filename: task.actualFilename || task.filename || '',
     downloadKey: task.downloadKey || '',
+    failureKind: task.failureKind || '',
+    failureCode: task.failureCode || '',
     status,
     error: error || '',
     time: now(),
@@ -387,9 +565,21 @@ function historyEntry(task, status, error) {
 
 function appendHistory(history, task, status, error) {
   if (task.recordHistory === false) return history;
-  if (history.some((item) => item.id === task.id && item.status === status)) return history;
+  const attemptId = task.attemptId || '';
+  if (attemptId && history.some((item) => item.attemptId === attemptId && item.status === status)) return history;
+  if (!attemptId && history.some((item) => item.id === task.id && item.status === status && !item.attemptId)) return history;
   history.unshift(historyEntry(task, status, error));
   return history.slice(0, 4000);
+}
+
+function canTransition(task, action) {
+  const status = task?.status || '';
+  if (action === 'pause') return ['downloading', 'waiting', 'resolving'].includes(status);
+  if (action === 'resume') return status === 'paused';
+  if (action === 'cancel') return !FINISHED.has(status);
+  if (action === 'retry') return ['failed', 'cancelled'].includes(status);
+  if (action === 'resolve') return ['resolving', 'paused', 'waiting', 'failed'].includes(status);
+  return false;
 }
 
 function cap(settings) {
@@ -418,6 +608,20 @@ function sameMediaItem(left, right) {
   return downloadKeyOf(left) === downloadKeyOf(right);
 }
 
+function isTrustedSender(sender) {
+  if (!sender) return false;
+  if (sender.id && sender.id !== EXT.runtime.id) return false;
+  const url = String(sender.url || sender.origin || '');
+  if (!url) return true;
+  try {
+    if (url.startsWith(EXT.runtime.getURL(''))) return true;
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'instagram.com' || host.endsWith('.instagram.com');
+  } catch (_) {
+    return false;
+  }
+}
+
 function normalizeTask(input) {
   const type = ['video', 'image', 'cover'].includes(input?.type) ? input.type : (input?.mediaType === 'video' ? 'video' : 'image');
   const postId = text(input?.postId || input?.videoId, 160);
@@ -428,6 +632,7 @@ function normalizeTask(input) {
   const backupUrls = [...new Set((Array.isArray(input?.backupUrls) ? input.backupUrls : [])
     .map((value) => text(value, 4000))
     .filter((url) => url !== primaryUrl && allowedMediaUrl(url)))].slice(0, 12);
+  const backupMeta = (Array.isArray(input?.backupMeta) ? input.backupMeta : []).slice(0, 12);
   const downloadKey = text(input?.downloadKey, 220) || downloadKeyOf({ ...input, postId, mediaId, index, type });
   return {
     id,
@@ -441,20 +646,26 @@ function normalizeTask(input) {
     creatorId: text(input?.creatorId, 160),
     author: text(input?.author, 160),
     title: text(input?.title, 300),
+    caption: text(input?.caption, 2000),
     publishTime: text(input?.publishTime, 80),
     pageUrl: text(input?.pageUrl, 2000),
     url: primaryUrl,
     primaryUrl,
     backupUrls,
+    backupMeta,
     backupIndex: 0,
     type,
     quality: text(input?.quality, 80),
     format: text(input?.format, 30),
     filename: safeFilename(input?.filename, { ...input, type, videoId: postId }),
+    saveAs: input?.saveAs === true,
     coverUrl: text(input?.coverUrl, 4000),
     width: Math.max(0, Number(input?.width) || 0),
     height: Math.max(0, Number(input?.height) || 0),
     downloadKey,
+    scopeKey: text(input?.scopeKey, 80) || 'legacy',
+    batchId: text(input?.batchId, 80),
+    clientRequestId: text(input?.clientRequestId, 120),
     queue: input?.queue === 'creator' ? 'creator' : 'current',
     validateMedia: input?.validateMedia === true,
     recordHistory: input?.recordHistory !== false,
@@ -489,16 +700,43 @@ function debugLog(message, extra) {
   try { Promise.resolve(EXT.runtime.sendMessage({ type: 'INSTAGRAM_DL_DEBUG', line })).catch(() => {}); } catch (_) {}
 }
 
-async function discardFailedDownload(downloadId) {
-  if (!Number.isInteger(downloadId)) return;
+async function discardFailedDownload(downloadId, options = {}) {
+  if (!Number.isInteger(downloadId)) return { ok: false, reason: 'invalid-id' };
   const notes = [];
+  const found = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id: downloadId }]).catch(() => []);
+  const item = found?.[0];
+  if (!item) {
+    debugLog('清除失败下载', 'id=' + downloadId + ' 记录不存在');
+    return { ok: true, reason: 'missing' };
+  }
+  if (!ownedDownload(item)) {
+    debugLog('清除失败下载', 'id=' + downloadId + ' 非本扩展归属，跳过删文件');
+    return { ok: false, reason: 'not-owned' };
+  }
   try { await DownloaderKit.runtime.invoke(EXT.downloads.cancel, EXT.downloads, [downloadId]); notes.push('已取消'); }
   catch (error) { notes.push('取消失败:' + (error?.message || error)); }
-  try { await DownloaderKit.runtime.invoke(EXT.downloads.removeFile, EXT.downloads, [downloadId]); notes.push('已删文件'); }
-  catch (error) { notes.push('删文件失败:' + (error?.message || error)); }
+  const allowDelete = options.removeFile === true
+    || item.state === 'interrupted'
+    || looksLikeHtmlDump(item)
+    || (item.state === 'complete' && (Number(item.bytesReceived) || 0) < 1024);
+  if (allowDelete) {
+    try { await DownloaderKit.runtime.invoke(EXT.downloads.removeFile, EXT.downloads, [downloadId]); notes.push('已删文件'); }
+    catch (error) { notes.push('删文件失败:' + (error?.message || error)); }
+  } else {
+    notes.push('保留本地文件');
+  }
   try { await DownloaderKit.runtime.invoke(EXT.downloads.erase, EXT.downloads, [{ id: downloadId }]); notes.push('已清除记录'); }
   catch (error) { notes.push('清除失败:' + (error?.message || error)); }
   debugLog('清除失败下载', 'id=' + downloadId + ' ' + notes.join(' | '));
+  return { ok: true, notes };
+}
+
+function syncCandidateMeta(task, candidate) {
+  if (!candidate || typeof candidate !== 'object') return;
+  if (candidate.format) task.format = text(candidate.format, 12);
+  if (Number(candidate.width) > 0) task.width = Number(candidate.width);
+  if (Number(candidate.height) > 0) task.height = Number(candidate.height);
+  if (candidate.width && candidate.height) task.quality = candidate.width + 'x' + candidate.height;
 }
 
 function nextDownloadAddress(task) {
@@ -507,100 +745,241 @@ function nextDownloadAddress(task) {
   if (!allowedMediaUrl(next)) return false;
   task.backupIndex = index + 1;
   task.url = next;
+  const meta = Array.isArray(task.backupMeta) ? task.backupMeta[index] : null;
+  syncCandidateMeta(task, meta);
   task.status = 'waiting';
   task.downloadId = null;
   task.error = '';
   task.progress = 0;
   task.bytesReceived = 0;
   task.totalBytes = 0;
+  task.retryAfter = 0;
   task.updatedAt = now();
   return true;
+}
+
+const NETWORK_RETRY_LIMIT = 2;
+const NETWORK_RETRY_DELAY_MS = 400;
+let retryTimer = 0;
+
+function armRetrySchedule(at) {
+  const wait = Math.max(0, Number(at) - Date.now());
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = setTimeout(() => {
+    retryTimer = 0;
+    requestSchedule();
+  }, wait);
+}
+
+function interruptCodeFrom(error, item) {
+  const fromItem = String(item?.error || '');
+  if (fromItem) return fromItem;
+  const match = String(error?.message || error || '').match(/\b(USER_CANCELED|USER_SHUTDOWN|NETWORK_[A-Z]+|SERVER_[A-Z]+|FILE_[A-Z]+|CRASH)\b/);
+  return match ? match[1] : '';
+}
+
+function classifyFailure(errorCode, invalidMedia) {
+  if (invalidMedia) return 'invalid';
+  const code = String(errorCode || '');
+  if (/^(?:access_denied|denied)$/i.test(code)) return 'denied';
+  if (/^(?:login_required|login)$/i.test(code)) return 'login_required';
+  if (/^(?:rate_limited|rate)$/i.test(code)) return 'rate_limited';
+  if (/^(?:expired)$/i.test(code)) return 'expired';
+  if (/^(?:invalid_media|invalid)$/i.test(code)) return 'invalid';
+  if (/^USER_CANCELED$/i.test(code)) return 'cancel';
+  if (/^NETWORK_DISCONNECTED$/i.test(code)) return 'offline';
+  if (/^FILE_(?:BLOCKED|SECURITY_CHECK_FAILED|VIRUS_INFECTED)$/i.test(code)) return 'denied';
+  if (/^FILE_(?:FAILED|ACCESS_DENIED|NO_SPACE|NAME_TOO_LONG|TOO_LARGE)$/i.test(code)) return 'storage';
+  if (/^SERVER_BAD_CONTENT$/i.test(code)) return 'expired';
+  if (/^SERVER_UNAUTHORIZED$/i.test(code)) return 'login_required';
+  if (/^SERVER_(?:FORBIDDEN|CERT_PROBLEM|CROSS_ORIGIN_REDIRECT)$/i.test(code)) return 'denied';
+  if (/^FILE_(?:TOO_SHORT|HASH_MISMATCH)$/i.test(code)) return 'invalid';
+  if (/^NETWORK_|^SERVER_(?:FAILED|UNREACHABLE|NO_RANGE|CONTENT_LENGTH_MISMATCH)$|^FILE_TRANSIENT_ERROR$/i.test(code)) return 'network';
+  return 'unknown';
+}
+
+function parkForRetry(task, delayMs) {
+  task.status = 'waiting';
+  task.downloadId = null;
+  task.error = '';
+  task.progress = 0;
+  task.bytesReceived = 0;
+  task.totalBytes = 0;
+  task.retryAfter = Date.now() + Math.max(0, delayMs || 0);
+  task.updatedAt = now();
+}
+
+async function failTask(task, message) {
+  task.status = 'failed';
+  task.error = message;
+  task.updatedAt = now();
+  return { terminal: true, alternate: false, failed: true };
+}
+
+async function applyDownloadFailure(task, extra = {}) {
+  const kind = extra.kind || classifyFailure(extra.errorCode, extra.invalidMedia === true);
+  task.failureKind = kind;
+  task.failureCode = text(extra.errorCode || kind, 120);
+  if (kind === 'cancel') {
+    task.status = 'cancelled';
+    task.error = '';
+    task.updatedAt = now();
+    return { terminal: true, alternate: false, failed: false };
+  }
+  if (kind === 'storage') return failTask(task, await t('failStorage'));
+  if (kind === 'denied') return failTask(task, await t('failDenied'));
+  if (kind === 'login_required') return failTask(task, await t('loginExpired'));
+  if (kind === 'rate_limited') return failTask(task, await t('failRateLimited'));
+  if (kind === 'offline') return failTask(task, await t('failNetwork'));
+  if (kind === 'network') {
+    const attempts = Number(task.networkAttempts) || 0;
+    if (attempts < NETWORK_RETRY_LIMIT) {
+      task.networkAttempts = attempts + 1;
+      parkForRetry(task, NETWORK_RETRY_DELAY_MS);
+      return { terminal: false, alternate: true, failed: false };
+    }
+    return failTask(task, await t('failNetwork'));
+  }
+  if (kind === 'expired' || kind === 'invalid') {
+    if (nextDownloadAddress(task)) return { terminal: false, alternate: true, failed: false };
+    return failTask(task, await t(kind === 'expired' ? 'needReopen' : 'failInvalid', kind === 'expired' ? { count: 1 } : undefined));
+  }
+  const message = await t('failUnknown');
+  return failTask(task, task.failureCode ? message + ' (' + task.failureCode + ')' : message);
+}
+
+async function recoverFromNativeFailure(task, item, extra = {}) {
+  const failedId = task.downloadId;
+  const result = await applyDownloadFailure(task, {
+    errorCode: interruptCodeFrom(extra.error, item),
+    invalidMedia: extra.invalidMedia === true
+  });
+  if ((result.alternate || result.failed) && Number.isInteger(failedId)) await discardFailedDownload(failedId);
+  return result;
+}
+
+function makeAttemptId() {
+  return 'att-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+async function findOwnedDownloadForTask(task) {
+  const requestUrl = downloadRequestUrl(task.url);
+  if (!requestUrl) return null;
+  const items = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ url: requestUrl }]).catch(() => []);
+  const owned = (items || []).filter((item) => ownedDownload(item));
+  const active = owned.filter((item) => item.state === 'in_progress');
+  if (active.length === 1) return active[0];
+  if (active.length > 1) return null;
+  const recentComplete = owned
+    .filter((item) => item.state === 'complete' && !invalidCompletedMedia(task, item))
+    .sort((a, b) => (b.endTime ? Date.parse(b.endTime) : 0) - (a.endTime ? Date.parse(a.endTime) : 0));
+  if (recentComplete.length === 1 && task.attemptStartedAt && Date.now() - task.attemptStartedAt < 120000) {
+    return recentComplete[0];
+  }
+  return null;
 }
 
 async function schedule() {
   if (scheduling) return;
   scheduling = true;
   try {
-    let state = await stored();
-    while (state.tasks.filter((task) => task.status === 'downloading').length < cap(state.settings)) {
-      const task = state.tasks.find((item) => item.status === 'waiting');
-      if (!task) break;
-      task.status = 'downloading';
-      task.error = '';
-      task.updatedAt = now();
-      debugLog('开始下载', briefUrl(task.url) + ' 备用' + ((task.backupUrls || []).length - (task.backupIndex || 0)) + '个');
-      await save({ tasks: state.tasks }); // Persist before downloads.download so an MV3 restart can recover it.
-      notify();
-      try {
-        if (!await probeMediaAddress(task)) {
-          debugLog('跳过无权限或非 MP4 地址', briefUrl(task.url));
-          if (!nextDownloadAddress(task)) {
-            task.status = 'failed';
-            task.error = '下载地址没有返回 MP4 视频';
-            task.updatedAt = now();
-            state.history = appendHistory(state.history, task, 'failed', task.error);
-          }
-          await save({ tasks: state.tasks, history: state.history });
-          notify(task.status === 'waiting' ? 'tasks' : 'terminal');
-          state = await stored();
-          continue;
+    while (true) {
+      const picked = await withState(async () => {
+        const state = await stored();
+        if (state.tasks.filter((task) => task.status === 'downloading').length >= cap(state.settings)) return null;
+        const nowMs = Date.now();
+        const waiting = state.tasks.filter((item) => item.status === 'waiting');
+        const task = waiting.find((item) => !item.retryAfter || item.retryAfter <= nowMs);
+        if (!task) {
+          const nextAt = waiting.map((item) => Number(item.retryAfter) || 0).filter((at) => at > nowMs).sort((a, b) => a - b)[0];
+          if (nextAt) armRetrySchedule(nextAt);
+          return null;
         }
-        task.downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
-          url: task.url,
-          filename: safeFilename(task.filename, task),
-          saveAs: false,
-          conflictAction: 'uniquify'
-        }]);
+        if (state.settings?.validateMedia === true) task.validateMedia = true;
+        task.retryAfter = 0;
+        task.status = 'downloading';
+        task.downloadId = null;
+        task.attemptId = makeAttemptId();
+        task.attemptStartedAt = now();
+        task.error = '';
         task.updatedAt = now();
+        debugLog('开始下载', briefUrl(task.url) + ' 备用' + ((task.backupUrls || []).length - (task.backupIndex || 0)) + '个');
         await save({ tasks: state.tasks });
         notify();
-        // A tiny download may already be complete before download() returns its ID.
-        // Its onChanged callback is serialized behind this scheduler, so inspect
-        // the native state now instead of depending on event timing.
-        const native = (await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id: task.downloadId }]).catch(() => []))[0];
-        if (ownedDownload(native) && native.state === 'complete' && !invalidCompletedMedia(task, native)) {
-          task.status = 'completed';
-          task.progress = 100;
-          task.bytesReceived = native.bytesReceived || 0;
-          task.totalBytes = native.totalBytes || 0;
+        return { taskId: task.id, attemptId: task.attemptId };
+      });
+      if (!picked) break;
+
+      // Network probe runs outside the state lock so pause/cancel stay responsive (OPT-13).
+      const probeTask = await withState(async () => {
+        const state = await stored();
+        return state.tasks.find((item) => item.id === picked.taskId && item.attemptId === picked.attemptId) || null;
+      });
+      if (!probeTask || probeTask.status !== 'downloading') continue;
+      const probed = await probeMediaAddress(probeTask);
+
+      await withState(async () => {
+        const state = await stored();
+        const task = state.tasks.find((item) => item.id === picked.taskId && item.attemptId === picked.attemptId);
+        if (!task || task.status !== 'downloading') return;
+        try {
+          if (!probed.ok) {
+            debugLog('跳过预检失败地址', (probed.kind || 'unknown') + ' ' + briefUrl(task.url));
+            const result = await applyDownloadFailure(task, {
+              kind: classifyFailure(probed.kind, probed.kind === 'invalid_media'),
+              errorCode: probed.kind || 'unknown'
+            });
+            if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+            await save({ tasks: state.tasks, history: state.history });
+            notify(task.status === 'waiting' ? 'tasks' : 'terminal');
+            return;
+          }
+          const finalFilename = safeFilename(task.filename, task);
+          const requestUrl = downloadRequestUrl(task.url);
+          rememberRequestedFilename(requestUrl, finalFilename);
+          try {
+            task.downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
+              url: requestUrl, filename: finalFilename, saveAs: task.saveAs === true, conflictAction: 'uniquify'
+            }]);
+          } catch (error) {
+            requestedFilenames.delete(requestUrl);
+            throw error;
+          }
           task.updatedAt = now();
-          state.history = appendHistory(state.history, task, 'completed');
-          await save({ tasks: state.tasks, history: state.history });
-          notify('terminal');
-        } else if (ownedDownload(native) && (native.state === 'interrupted'
-          || (native.state === 'complete' && invalidCompletedMedia(task, native)))) {
-          const failedId = task.downloadId;
-          debugLog('下载中断', (native.error || '未知') + ' ' + briefUrl(task.url));
-          const switched = native.error !== 'USER_CANCELED' && nextDownloadAddress(task);
-          if (switched) {
-            debugLog('改用备用地址', briefUrl(task.url));
-            await discardFailedDownload(failedId);
-          }
-          else {
-            task.status = native.error === 'USER_CANCELED' ? 'cancelled' : 'failed';
-            task.error = native.error || await t('downloadInterrupted');
+          await save({ tasks: state.tasks });
+          notify();
+          const native = (await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id: task.downloadId }]).catch(() => []))[0];
+          if (ownedDownload(native) && native.state === 'complete' && !invalidCompletedMedia(task, native)) {
+            task.status = 'completed';
+            task.progress = 100;
+            task.bytesReceived = native.bytesReceived || 0;
+            task.totalBytes = native.totalBytes || 0;
+            task.actualFilename = native.filename || finalFilename;
             task.updatedAt = now();
-            if (task.status === 'failed') {
-              state.history = appendHistory(state.history, task, 'failed', task.error);
-              await discardFailedDownload(failedId);
-            }
+            state.history = appendHistory(state.history, task, 'completed');
+            await rememberCompletedIndex(task);
+            await maybeEnqueueMetadata(state, task);
+            await save({ tasks: state.tasks, history: state.history });
+            notify('terminal');
+          } else if (ownedDownload(native) && (native.state === 'interrupted'
+            || (native.state === 'complete' && invalidCompletedMedia(task, native)))) {
+            debugLog('下载中断', (native.error || '未知') + ' ' + briefUrl(task.url));
+            const result = await recoverFromNativeFailure(task, native, {
+              invalidMedia: native.state === 'complete' && invalidCompletedMedia(task, native)
+            });
+            if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+            await save({ tasks: state.tasks, history: state.history });
+            notify(task.status === 'waiting' ? 'tasks' : 'terminal');
           }
+        } catch (error) {
+          const failedId = task.downloadId;
+          const result = await applyDownloadFailure(task, { errorCode: interruptCodeFrom(error) });
+          if ((result.alternate || result.failed) && Number.isInteger(failedId)) await discardFailedDownload(failedId);
+          if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
           await save({ tasks: state.tasks, history: state.history });
           notify(task.status === 'waiting' ? 'tasks' : 'terminal');
         }
-      } catch (error) {
-        if (nextDownloadAddress(task)) {
-          await save({ tasks: state.tasks });
-        } else {
-          task.status = 'failed';
-          task.error = String(error?.message || error);
-          task.updatedAt = now();
-          state.history = appendHistory(state.history, task, 'failed', task.error);
-          await save({ tasks: state.tasks, history: state.history });
-        }
-        notify();
-      }
-      state = await stored();
+      });
     }
   } finally {
     scheduling = false;
@@ -612,56 +991,63 @@ async function reconcile() {
   let changed = false;
   for (const task of state.tasks) {
     if (!ACTIVE.has(task.status)) continue;
-    // downloads.download may not have returned before MV3 stops. That task has
-    // no native download to reconcile, so make it eligible for a fresh start.
+    // downloads.download may not have returned before MV3 stops. Prefer binding an
+    // owned native download for this attempt instead of creating a duplicate.
     if (!Number.isInteger(task.downloadId)) {
       if (task.status === 'downloading') {
-        task.status = 'waiting';
-        task.downloadId = null;
-        task.updatedAt = now();
-        changed = true;
+        const bound = await findOwnedDownloadForTask(task);
+        if (bound) {
+          task.downloadId = bound.id;
+          task.updatedAt = now();
+          changed = true;
+        } else {
+          const startedAt = Number(task.attemptStartedAt) || Number(task.updatedAt) || 0;
+          if (startedAt && Date.now() - startedAt < 15000) continue;
+          task.status = 'waiting';
+          task.downloadId = null;
+          task.updatedAt = now();
+          changed = true;
+        }
       }
-      continue;
+      if (!Number.isInteger(task.downloadId)) continue;
     }
     const found = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id: task.downloadId }]).catch(() => []);
-    const item = found[0];
+    let item = found[0];
     if (!ownedDownload(item)) {
-      if (task.status === 'downloading') { task.status = 'waiting'; task.downloadId = null; task.updatedAt = now(); changed = true; }
-      continue;
+      if (task.status === 'downloading') {
+        const bound = await findOwnedDownloadForTask(task);
+        if (bound) {
+          task.downloadId = bound.id;
+          item = bound;
+          task.updatedAt = now();
+          changed = true;
+        } else {
+          task.status = 'waiting';
+          task.downloadId = null;
+          task.updatedAt = now();
+          changed = true;
+          continue;
+        }
+      } else continue;
     }
     task.bytesReceived = item.bytesReceived || 0;
     task.totalBytes = item.totalBytes || 0;
     if (item.state === 'complete' && !invalidCompletedMedia(task, item)) {
       task.status = 'completed'; task.updatedAt = now();
-      state.history = appendHistory(state.history, task, 'completed'); changed = true;
+      state.history = appendHistory(state.history, task, 'completed');
+      await rememberCompletedIndex(task);
+      changed = true;
     } else if (item.state === 'complete' && invalidCompletedMedia(task, item)) {
-      const failedId = task.downloadId;
       debugLog('下载到的是网页而不是视频', briefUrl(task.url));
-      const switched = nextDownloadAddress(task);
-      if (switched) await discardFailedDownload(failedId);
-      else {
-        task.status = 'failed';
-        task.error = await t('downloadInterrupted');
-        task.updatedAt = now();
-        state.history = appendHistory(state.history, task, 'failed', task.error);
-        await discardFailedDownload(failedId);
-      }
+      const result = await recoverFromNativeFailure(task, item, { invalidMedia: true });
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
       changed = true;
     } else if (item.paused || task.status === 'paused') {
       task.status = 'paused';
       changed = true;
     } else if (item.state === 'interrupted') {
-      const failedId = task.downloadId;
-      const switched = task.status === 'downloading' && item.error !== 'USER_CANCELED' && nextDownloadAddress(task);
-      if (switched) await discardFailedDownload(failedId);
-      else {
-        task.status = item.error === 'USER_CANCELED' ? 'cancelled' : 'failed';
-        task.error = item.error || await t('downloadInterrupted'); task.updatedAt = now();
-        if (task.status === 'failed') {
-          state.history = appendHistory(state.history, task, 'failed', task.error);
-          await discardFailedDownload(failedId);
-        }
-      }
+      const result = await recoverFromNativeFailure(task, item);
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
       changed = true;
     } else if (task.status === 'downloading') changed = true;
   }
@@ -717,20 +1103,17 @@ EXT.downloads.onChanged.addListener((delta) => {
     let alternate = false;
     if (outcome === 'complete' && !invalidCompletedMedia(task, item)) {
       task.status = 'completed'; task.progress = 100;
+      task.actualFilename = item?.filename || task.actualFilename || task.filename || '';
       state.history = appendHistory(state.history, task, 'completed');
+      await rememberCompletedIndex(task);
+      await maybeEnqueueMetadata(state, task);
       terminal = true;
     } else if (outcome === 'complete' && invalidCompletedMedia(task, item)) {
-      const failedId = task.downloadId;
       debugLog('下载到的是网页而不是视频', briefUrl(task.url));
-      alternate = task.status === 'downloading' && nextDownloadAddress(task);
-      if (alternate) await discardFailedDownload(failedId);
-      else {
-        task.status = 'failed';
-        task.error = await t('downloadInterrupted');
-        state.history = appendHistory(state.history, task, 'failed', task.error);
-        await discardFailedDownload(failedId);
-        terminal = true;
-      }
+      const result = await recoverFromNativeFailure(task, item, { invalidMedia: true });
+      alternate = result.alternate;
+      terminal = result.terminal;
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
     } else if (outcome === 'interrupted' && (item?.error === 'USER_CANCELED' || task.status === 'cancelled')) {
       task.status = 'cancelled';
       task.error = '';
@@ -738,23 +1121,11 @@ EXT.downloads.onChanged.addListener((delta) => {
     } else if (item?.paused || task.status === 'paused') {
       task.status = 'paused';
     } else if (outcome === 'interrupted') {
-      const failedId = task.downloadId;
-      const errorCode = item?.error || '';
-      debugLog('下载中断', (errorCode || '未知') + ' ' + briefUrl(task.url));
-      alternate = task.status === 'downloading' && errorCode !== 'USER_CANCELED' && nextDownloadAddress(task);
-      if (alternate) {
-        debugLog('改用备用地址', briefUrl(task.url));
-        await discardFailedDownload(failedId);
-      }
-      else {
-        task.status = errorCode === 'USER_CANCELED' || task.status === 'cancelled' ? 'cancelled' : 'failed';
-        task.error = errorCode || await t('downloadInterrupted');
-        if (task.status === 'failed') {
-          state.history = appendHistory(state.history, task, 'failed', task.error);
-          await discardFailedDownload(failedId);
-        }
-        terminal = true;
-      }
+      debugLog('下载中断', ((item?.error) || '未知') + ' ' + briefUrl(task.url));
+      const result = await recoverFromNativeFailure(task, item);
+      alternate = result.alternate;
+      terminal = result.terminal;
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
     }
     task.updatedAt = now();
     await save({ tasks: state.tasks, history: state.history });
@@ -763,10 +1134,129 @@ EXT.downloads.onChanged.addListener((delta) => {
   });
 });
 
+function metadataPayload(task) {
+  return {
+    schemaVersion: 1,
+    shortcode: task.shortcode || '',
+    postId: task.postId || '',
+    author: task.author || '',
+    caption: task.caption || task.title || '',
+    pageUrl: String(task.pageUrl || '').replace(/[?#].*$/, ''),
+    publishTime: task.publishTime || null,
+    media: [{
+      mediaId: task.mediaId || '',
+      index: Number(task.index) || 1,
+      type: task.mediaType || task.type || '',
+      width: Number(task.width) || 0,
+      height: Number(task.height) || 0,
+      filename: task.actualFilename || task.filename || '',
+      status: 'completed'
+    }],
+    downloadedAt: now(),
+    status: 'completed'
+  };
+}
+
+function sidecarBasePath(task) {
+  const name = safeFilename(task.filename, task);
+  const slash = name.lastIndexOf('/');
+  const dir = slash >= 0 ? name.slice(0, slash + 1) : '';
+  const stem = (slash >= 0 ? name.slice(slash + 1) : name).replace(/\.[a-z0-9]{1,8}$/i, '');
+  return dir + (stem || 'instagram');
+}
+
+async function maybeEnqueueMetadata(state, task) {
+  if (!state.settings?.saveMetadata || task.metadataAttached || task.type === 'meta') return;
+  task.metadataAttached = true;
+  const base = sidecarBasePath(task);
+  const json = JSON.stringify(metadataPayload(task), null, 2);
+  const caption = String(task.caption || task.title || '');
+  const sidecars = [
+    { suffix: '.metadata.json', body: json, mime: 'application/json' },
+    { suffix: '.caption.txt', body: caption, mime: 'text/plain' }
+  ];
+  for (const item of sidecars) {
+    const dataUrl = 'data:' + item.mime + ';charset=utf-8,' + encodeURIComponent(item.body);
+    const filename = safeFilename(base + item.suffix, { ...task, format: item.suffix.endsWith('json') ? 'json' : 'txt', type: 'image' });
+    try {
+      await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
+        url: dataUrl,
+        filename,
+        conflictAction: 'uniquify',
+        saveAs: false
+      }]);
+    } catch (error) {
+      debugLog('元数据旁路文件失败', String(error?.message || error));
+    }
+  }
+}
+
+async function refreshTaskResource(task) {
+  let path;
+  try { path = new URL(task.pageUrl).pathname; } catch (_) { return false; }
+  const postMatch = /^\/(?:[\w._]+\/)?(p|reels?)\/([\w-]+)\/?$/.exec(path);
+  const storyMatch = /^\/stories\/(?!highlights)([\w._]+)\/([\w-]+)?\/?$/.exec(path);
+  const highlightMatch = /^\/stories\/highlights\/([\w-]+)\/?$/.exec(path);
+  let result = null;
+  if (postMatch && (!task.shortcode || postMatch[2] === task.shortcode)) {
+    result = await resolvePostInTab({ shortcode: postMatch[2], kind: postMatch[1] === 'p' ? 'p' : 'reel' }).catch(() => null);
+  } else if (storyMatch) {
+    result = await resolvePostInTab({
+      kind: 'story',
+      username: storyMatch[1],
+      storyId: storyMatch[2] || task.mediaId || task.postId || ''
+    }).catch(() => null);
+  } else if (highlightMatch) {
+    result = await resolvePostInTab({
+      kind: 'highlight',
+      highlightId: highlightMatch[1],
+      storyId: task.mediaId || task.postId || ''
+    }).catch(() => null);
+  } else {
+    return false;
+  }
+  const post = result?.post;
+  if (!post) return false;
+  if (task.shortcode && post.shortcode && post.shortcode !== task.shortcode) return false;
+  const index = Number(task.index) || 1;
+  const mediaType = task.type === 'cover' ? 'image' : task.type;
+  const matches = (post.media || []).filter((media) => {
+    const typeOk = (media.type === 'video' ? 'video' : 'image') === (mediaType === 'video' ? 'video' : 'image');
+    const indexOk = Number(media.index) === index;
+    const idOk = !task.mediaId || String(media.id) === String(task.mediaId)
+      || (task.type === 'cover' && String(media.id) + '-cover' === String(task.mediaId));
+    return typeOk && indexOk && idOk;
+  });
+  if (matches.length !== 1) return false;
+  const media = matches[0];
+  const candidates = mediaType === 'video' ? (media.videoCandidates || []) : (media.imageCandidates || []);
+  const stale = new Set([task.url, task.primaryUrl, ...(task.backupUrls || [])]);
+  const fresh = (candidates || [])
+    .map((candidate) => ({
+      url: candidate.url,
+      width: candidate.width || 0,
+      height: candidate.height || 0,
+      format: candidate.format || ''
+    }))
+    .filter((candidate) => allowedMediaUrl(candidate.url) && !stale.has(candidate.url))
+    .slice(0, 13);
+  if (!fresh.length) return false;
+  task.primaryUrl = fresh[0].url;
+  task.url = fresh[0].url;
+  task.backupUrls = fresh.slice(1).map((item) => item.url);
+  task.backupMeta = fresh.slice(1);
+  task.backupIndex = 0;
+  syncCandidateMeta(task, fresh[0]);
+  if (post.caption) task.caption = text(post.caption, 2000);
+  return true;
+}
+
 async function control(state, id, action) {
   const task = state.tasks.find((item) => item.id === id);
   if (!task) throw new Error(await t('taskNotFound'));
-  if (action === 'pause' && (task.status === 'downloading' || task.status === 'waiting')) {
+  if (!['pause', 'resume', 'cancel', 'retry'].includes(action)) throw new Error(await t('invalidAction'));
+  if (!canTransition(task, action)) return task;
+  if (action === 'pause') {
     if (task.status === 'downloading' && Number.isInteger(task.downloadId)) {
       try {
         await DownloaderKit.runtime.invoke(EXT.downloads.pause, EXT.downloads, [task.downloadId]);
@@ -776,7 +1266,7 @@ async function control(state, id, action) {
       }
     }
     task.status = 'paused';
-  } else if (action === 'resume' && task.status === 'paused') {
+  } else if (action === 'resume') {
     if (Number.isInteger(task.downloadId)) {
       try {
         await DownloaderKit.runtime.invoke(EXT.downloads.resume, EXT.downloads, [task.downloadId]);
@@ -790,25 +1280,108 @@ async function control(state, id, action) {
         task.totalBytes = 0;
       }
     } else {
-      task.status = 'waiting';
+      task.status = allowedMediaUrl(task.url) ? 'waiting' : 'failed';
+      if (task.status === 'failed') task.error = await t('needReopen', { count: 1 });
     }
-  } else if (action === 'cancel' && !FINISHED.has(task.status)) {
+  } else if (action === 'cancel') {
     task.status = 'cancelled';
+    task.error = '';
     if (Number.isInteger(task.downloadId)) await DownloaderKit.runtime.invoke(EXT.downloads.cancel, EXT.downloads, [task.downloadId]).catch(() => {});
-  } else if (action === 'retry' && ['failed', 'cancelled'].includes(task.status)) {
-    task.status = 'waiting'; task.downloadId = null; task.error = ''; task.progress = 0; task.bytesReceived = 0; task.totalBytes = 0;
+  } else if (action === 'retry') {
+    const reopen = await t('needReopen', { count: 1 });
+    if (task.failureKind === 'denied' || task.failureKind === 'login_required' || task.failureKind === 'rate_limited') {
+      return task;
+    }
+    if (task.failureKind === 'expired' || (!task.failureKind && task.error === reopen)) {
+      if (!await refreshTaskResource(task)) {
+        await failTask(task, reopen);
+        return task;
+      }
+    }
+    if (!allowedMediaUrl(task.primaryUrl || task.url)) throw new Error(await t('needReopen', { count: 1 }));
+    task.status = 'waiting';
+    task.downloadId = null;
+    task.error = '';
+    task.progress = 0;
+    task.bytesReceived = 0;
+    task.totalBytes = 0;
     task.url = task.primaryUrl || task.url;
     task.backupIndex = 0;
-  } else if (!['pause', 'resume', 'cancel', 'retry'].includes(action)) throw new Error(await t('invalidAction'));
+    task.networkAttempts = 0;
+    task.retryAfter = 0;
+    task.failureKind = '';
+    task.failureCode = '';
+    task.attemptId = makeAttemptId();
+    task.attemptStartedAt = 0;
+  }
   task.updatedAt = now();
   return task;
 }
 
-EXT.runtime.onMessage.addListener((message, _sender, respond) => {
+EXT.runtime.onMessage.addListener((message, sender, respond) => {
   const type = message?.type;
-  if (!String(type || '').startsWith('INSTAGRAM_DL_') || type === 'INSTAGRAM_DL_FETCH_JSON' || type === 'INSTAGRAM_DL_TASKS_CHANGED' || type === 'INSTAGRAM_DL_DEBUG' || type === 'INSTAGRAM_DL_PAGE_INFO' || type === 'INSTAGRAM_DL_READ_PAGE_INFO' || type === 'INSTAGRAM_DL_GET_INFO' || type === 'INSTAGRAM_DL_RESOLVE_POST_TAB' || type === 'INSTAGRAM_DL_GET_POST' || type === 'INSTAGRAM_DL_CACHE_READ' || type === 'INSTAGRAM_DL_CACHE_WRITE') return undefined;
+  if (!String(type || '').startsWith('INSTAGRAM_DL_') || type === 'INSTAGRAM_DL_TASKS_CHANGED' || type === 'INSTAGRAM_DL_DEBUG' || type === 'INSTAGRAM_DL_PAGE_INFO' || type === 'INSTAGRAM_DL_READ_PAGE_INFO' || type === 'INSTAGRAM_DL_GET_INFO' || type === 'INSTAGRAM_DL_RESOLVE_POST_TAB' || type === 'INSTAGRAM_DL_GET_POST' || type === 'INSTAGRAM_DL_CACHE_READ' || type === 'INSTAGRAM_DL_CACHE_WRITE' || type === 'INSTAGRAM_DL_CACHE_CLEAR_SCOPE') return undefined;
+  if (!isTrustedSender(sender)) {
+    respond({ ok: false, error: 'untrusted-sender' });
+    return true;
+  }
   serial(async () => {
     const state = await stored();
+    if (type === 'INSTAGRAM_DL_SETTINGS_GET') {
+      return { ok: true, settings: state.settings || {}, revision: Number(state.settings?.revision) || 0 };
+    }
+    if (type === 'INSTAGRAM_DL_SETTINGS_UPDATE') {
+      const patch = message.patch && typeof message.patch === 'object' ? message.patch : {};
+      const allowed = [
+        'filenameTemplate', 'directoryTemplate', 'folderLayout', 'creatorFolders', 'carouselFolders',
+        'saveMetadata', 'zipPackaging', 'validateMedia', 'panelLayout', 'imageQuality',
+        'maxConcurrentDownloads', 'skipDownloaded', 'recordHistory', 'showFloatingButton',
+        'downloadLocation', 'hideAds'
+      ];
+      if (message.expectedRevision != null && Number(message.expectedRevision) !== Number(state.settings?.revision || 0)) {
+        return { ok: false, errorCode: 'revision_conflict', revision: Number(state.settings?.revision) || 0, settings: state.settings || {} };
+      }
+      const merged = { ...(state.settings || {}) };
+      for (const key of allowed) {
+        if (Object.prototype.hasOwnProperty.call(patch, key)) merged[key] = patch[key];
+      }
+      merged.revision = (Number(state.settings?.revision) || 0) + 1;
+      const next = DownloaderKit.settings?.normalizePrefs
+        ? DownloaderKit.settings.normalizePrefs(merged)
+        : merged;
+      next.revision = merged.revision;
+      await DownloaderKit.runtime.storageSet({ [SETTINGS_KEY]: next }, EXT);
+      return { ok: true, settings: next, revision: next.revision };
+    }
+    if (type === 'INSTAGRAM_DL_HISTORY_EXPORT') {
+      const format = message.format === 'csv' ? 'csv' : 'json';
+      const items = Array.isArray(state.history) ? state.history : [];
+      return { ok: true, format, count: items.length, items: items.map((item) => ({
+        id: item.id,
+        attemptId: item.attemptId || '',
+        author: item.author || '',
+        postId: item.postId || item.shortcode || '',
+        shortcode: item.shortcode || '',
+        index: item.index || 1,
+        mediaType: item.mediaType || item.type || '',
+        filename: item.filename || '',
+        status: item.status || '',
+        error: item.error || '',
+        failureCode: item.failureCode || '',
+        time: item.time || item.downloadedAt || 0,
+        pageUrl: String(item.pageUrl || '').replace(/[?#].*$/, ''),
+        width: item.width || 0,
+        height: item.height || 0,
+        bytesReceived: item.bytesReceived || 0
+      })) };
+    }
+    if (type === 'INSTAGRAM_DL_INDEX_HAS') {
+      return downloadIndexHas(message.keys, message.scopeKey);
+    }
+    if (type === 'INSTAGRAM_DL_INDEX_RESET') {
+      if (message.confirm !== true) throw new Error(await t('invalidAction'));
+      return downloadIndexReset(message.scopeKey);
+    }
     if (type === 'INSTAGRAM_DL_QUEUE_LIST') {
       const migrated = migrateTaskQueues(state.tasks);
       const finished = await syncActiveDownloads(state);
@@ -821,6 +1394,12 @@ EXT.runtime.onMessage.addListener((message, _sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_HISTORY_LIST') return { ok: true, history: state.history };
     if (type === 'INSTAGRAM_DL_HISTORY_CLEAR') { state.history = []; await save({ history: state.history }); notify('history'); return { ok: true }; }
+    if (type === 'INSTAGRAM_DL_OPEN_DOWNLOAD_SETTINGS') {
+      const store = DownloaderKit.runtime.detectStore();
+      const url = store === 'firefox' ? 'about:preferences#general' : store === 'edge' ? 'edge://settings/downloads' : 'chrome://settings/downloads';
+      await DownloaderKit.runtime.invoke(EXT.tabs.create, EXT.tabs, [{ url }]);
+      return { ok: true };
+    }
     if (type === 'INSTAGRAM_DL_OPEN_DOWNLOADS') {
       const url = typeof browser !== 'undefined' && browser.runtime?.getBrowserInfo ? 'about:downloads' : 'chrome://downloads/';
       if (!EXT.tabs?.create) throw new Error(await t('cannotOpenDownloads'));
@@ -830,6 +1409,7 @@ EXT.runtime.onMessage.addListener((message, _sender, respond) => {
     if (type === 'INSTAGRAM_DL_DATA_CLEAR') {
       const scope = message.scope;
       if (!['history', 'tasks', 'all'].includes(scope)) throw new Error(await t('invalidClearScope'));
+      if (scope === 'all') await clearResourceCache();
       if (scope === 'history' || scope === 'all') state.history = [];
       if (scope === 'tasks' || scope === 'all') {
         await Promise.all(state.tasks
@@ -848,37 +1428,76 @@ EXT.runtime.onMessage.addListener((message, _sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_QUEUE_ADD') {
       let added = 0; let skipped = 0; let duplicateCount = 0; let invalidCount = 0;
-      for (const input of Array.isArray(message.tasks) ? message.tasks : []) {
-        const task = normalizeTask(input);
+      const batchId = text(message.batchId, 80) || ('batch-' + Date.now().toString(36));
+      const clientRequestId = text(message.clientRequestId, 120);
+      const perItem = [];
+      const inputs = Array.isArray(message.tasks) ? message.tasks.slice(0, 200) : [];
+      const indexKeys = inputs
+        .filter((input) => input?.forceDuplicate !== true)
+        .map((input) => text(input?.downloadKey, 220) || downloadKeyOf(input))
+        .filter(Boolean);
+      const scopeForIndex = text(inputs[0]?.scopeKey, 80) || 'legacy';
+      const indexed = indexKeys.length
+        ? await downloadIndexHas(indexKeys, scopeForIndex).catch(() => ({ keys: [] }))
+        : { keys: [] };
+      const indexedSet = new Set(indexed.keys || []);
+      for (const input of inputs) {
+        const task = normalizeTask({ ...input, batchId: input?.batchId || batchId, clientRequestId: input?.clientRequestId || clientRequestId });
+        const mediaKey = task.downloadKey || downloadKeyOf(task);
         const duplicate = state.tasks.some((item) => item.id === task.id)
           || state.tasks.some((item) => !FINISHED.has(item.status) && sameMediaItem(item, task))
-          || (!input?.forceDuplicate && state.history.some((item) => item.status === 'completed' && sameMediaItem(item, task)));
-        if (!task.postId || (!allowedMediaUrl(task.url) && !task.pageUrl)) { skipped += 1; invalidCount += 1; continue; }
-        if (duplicate) { skipped += 1; duplicateCount += 1; continue; }
+          || (!input?.forceDuplicate && state.history.some((item) => item.status === 'completed' && sameMediaItem(item, task)))
+          || (!input?.forceDuplicate && indexedSet.has(mediaKey));
+        if (!task.postId || !allowedMediaUrl(task.url)) {
+          skipped += 1; invalidCount += 1;
+          perItem.push({ id: task.id, mediaKey, status: 'invalid' });
+          continue;
+        }
+        if (duplicate) {
+          skipped += 1; duplicateCount += 1;
+          perItem.push({ id: task.id, mediaKey, status: 'duplicate' });
+          continue;
+        }
+        if (state.settings?.validateMedia === true) task.validateMedia = true;
         state.tasks.push(task); added += 1;
+        perItem.push({ id: task.id, mediaKey, status: 'accepted' });
       }
       await save({ tasks: state.tasks }); notify();
       requestSchedule();
-      return { ok: true, added, skipped, duplicateCount, invalidCount, tasks: state.tasks };
+      return {
+        ok: true,
+        batchId,
+        clientRequestId,
+        added,
+        skipped,
+        duplicateCount,
+        invalidCount,
+        failed: 0,
+        perItem,
+        tasks: state.tasks
+      };
     }
     if (type === 'INSTAGRAM_DL_QUEUE_RESOLVE') {
       const task = state.tasks.find((item) => item.id === text(message.id, 180));
       if (!task) throw new Error(await t('taskNotFound'));
+      // A late page response must not restart a cancelled or finished task.
+      if (FINISHED.has(task.status) || !canTransition(task, 'resolve')) return { ok: true, task };
+      const wasPaused = task.status === 'paused';
       const url = text(message.url, 4000);
       const backups = [...new Set((Array.isArray(message.backupUrls) ? message.backupUrls : [])
         .map((value) => text(value, 4000))
         .filter((item) => item && item !== url && allowedMediaUrl(item)))].slice(0, 12);
       if (!allowedMediaUrl(url)) {
-        task.status = 'failed';
+        task.status = wasPaused ? 'paused' : 'failed';
         task.error = await t('needReopen', { count: 1 });
         task.updatedAt = now();
-        state.history = appendHistory(state.history, task, 'failed', task.error);
+        if (!wasPaused) state.history = appendHistory(state.history, task, 'failed', task.error);
       } else {
         task.url = url;
         task.primaryUrl = url;
         task.backupUrls = backups;
         task.backupIndex = 0;
-        task.status = 'waiting';
+        task.status = wasPaused ? 'paused' : 'waiting';
         task.error = '';
         task.updatedAt = now();
       }
@@ -908,22 +1527,39 @@ EXT.runtime.onMessage.addListener((message, _sender, respond) => {
       if (!['pause-all', 'resume-all', 'cancel-waiting', 'cancel-all', 'retry-failed', 'clear-completed'].includes(action)) throw new Error(await t('invalidBulkAction'));
       migrateTaskQueues(state.tasks);
       const scope = message.queue === 'creator' || message.queue === 'current' || message.queue === 'video' ? (message.queue === 'video' ? 'current' : message.queue) : '';
+      const results = [];
       for (const task of [...state.tasks]) {
         if (scope && task.queue !== scope) continue;
-        if (action === 'pause-all' && (task.status === 'downloading' || task.status === 'waiting')) await control(state, task.id, 'pause');
-        if (action === 'resume-all' && task.status === 'paused') await control(state, task.id, 'resume');
-        if (action === 'cancel-waiting' && task.status === 'waiting') await control(state, task.id, 'cancel');
-        if (action === 'cancel-all' && !FINISHED.has(task.status)) await control(state, task.id, 'cancel');
-        if (action === 'retry-failed' && task.status === 'failed') await control(state, task.id, 'retry');
+        try {
+          if (action === 'pause-all' && canTransition(task, 'pause')) await control(state, task.id, 'pause');
+          else if (action === 'resume-all' && canTransition(task, 'resume')) await control(state, task.id, 'resume');
+          else if (action === 'cancel-waiting' && task.status === 'waiting') await control(state, task.id, 'cancel');
+          else if (action === 'cancel-all' && canTransition(task, 'cancel')) await control(state, task.id, 'cancel');
+          else if (action === 'retry-failed' && canTransition(task, 'retry')) await control(state, task.id, 'retry');
+          else continue;
+          results.push({ id: task.id, ok: true });
+        } catch (error) {
+          results.push({ id: task.id, ok: false, error: String(error?.message || error) });
+        }
       }
-      if (action === 'clear-completed') state.tasks = state.tasks.filter((task) => task.status !== 'completed');
+      if (action === 'clear-completed') state.tasks = state.tasks.filter((task) => task.status !== 'completed' || (scope && task.queue !== scope));
       await save({ tasks: state.tasks }); notify(); requestSchedule();
-      return { ok: true, tasks: state.tasks };
+      return { ok: true, tasks: state.tasks, results };
     }
     return undefined;
   }).then(respond, (error) => respond({ ok: false, error: String(error?.message || error) }));
   return true;
 });
+
+async function recoverAfterWorkerWake() {
+  await reconcile();
+  const state = await stored();
+  const nextAt = state.tasks
+    .map((task) => Number(task.retryAfter) || 0)
+    .filter((at) => at > Date.now())
+    .sort((a, b) => a - b)[0];
+  if (nextAt) armRetrySchedule(nextAt);
+}
 
 EXT.runtime.onStartup?.addListener(() => { serial(holdIncompleteForStartup); });
 EXT.runtime.onInstalled?.addListener((details) => {
@@ -933,3 +1569,4 @@ EXT.runtime.onInstalled?.addListener((details) => {
 EXT.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === 'local' && changes?.[SETTINGS_KEY]) serial(schedule);
 });
+serial(recoverAfterWorkerWake);

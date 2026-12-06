@@ -41,7 +41,7 @@ const shell = DownloaderKit.shell.mount({
 
 动作完成后重新读取任务；失败显示错误。`shell.noteSuccess()` 只在浏览器确认完整保存后调用。诊断回调应提供可分享的状态摘要，移除签名 URL、Cookie 和用户隐私。
 
-远程配置默认地址为 `http://124.222.62.190:8081/api/config/{id}`，由后台固定白名单请求，保留缓存与内置回退。新扩展需在配置中心注册自己的 id。
+远程配置默认地址为 `https://config.toolvello.com/api/config/{id}`，由后台固定白名单请求，保留缓存与内置回退。新扩展需在配置中心注册自己的 id。
 
 ## 验证
 

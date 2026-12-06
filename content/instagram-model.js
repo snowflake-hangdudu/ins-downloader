@@ -3,7 +3,7 @@
 
   const AVATAR_HINT = /profile.?pic|profile.?photo|s150x150|s320x320|\/v\/t51\.\d+-19\//i;
   const STATIC_HINT = /\/static\/|\/rsrc\.php|instagram\.com\/accounts\//i;
-  const THUMB_HINT = /s150x150|s240x240|s320x320|p150x150|stp=dst-jpg_e15|stp=dst-jpg_e35/i;
+  const THUMB_HINT = /s150x150|s240x240|s320x320|p150x150/i;
 
   function text(value, limit) {
     return String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, limit || 500);
@@ -114,7 +114,7 @@
     const result = [];
     (Array.isArray(list) ? list : []).forEach((item) => {
       if (!item?.url) return;
-      const key = item.url.split('?')[0] + '|' + (item.width || 0) + '|' + (item.height || 0);
+      const key = item.url + '|' + (item.width || 0) + '|' + (item.height || 0);
       if (seen.has(key)) return;
       seen.add(key);
       result.push(item);
@@ -131,9 +131,9 @@
       const aThumb = looksLikeThumb(a.url) || looksLikeAvatar(a.url) ? 1 : 0;
       const bThumb = looksLikeThumb(b.url) || looksLikeAvatar(b.url) ? 1 : 0;
       if (aThumb !== bThumb) return aThumb - bThumb;
+      if (area(b) !== area(a)) return area(b) - area(a);
       const sourceRank = (item) => item.source === 'structured' ? 3 : item.source === 'srcset' ? 2 : 1;
       if (sourceRank(b) !== sourceRank(a)) return sourceRank(b) - sourceRank(a);
-      if (area(b) !== area(a)) return area(b) - area(a);
       return Math.max(b.width, b.height) - Math.max(a.width, a.height);
     });
   }
@@ -151,7 +151,7 @@
   function pickBest(list, kind) {
     const sorted = kind === 'video' ? sortVideoCandidates(list) : sortImageCandidates(list);
     if (!sorted.length) return null;
-    const primary = { ...sorted[0], backupUrls: sorted.slice(1).map((item) => item.url).filter(Boolean).slice(0, 12) };
+    const primary = { ...sorted[0], backupUrls: [...new Set(sorted.slice(1).map((item) => item.url).filter((url) => url && url !== sorted[0].url))].slice(0, 12) };
     return primary;
   }
 
@@ -166,15 +166,28 @@
       const next = candidate(item?.url, { ...item, source: source || 'structured' });
       if (next) list.push(next);
     });
-    ['display_url', 'display_src', 'thumbnail_src', 'thumbnail_url', 'image_url'].forEach((key) => {
-      const next = candidate(node?.[key], { width: node?.original_width || node?.width, height: node?.original_height || node?.height, source: source || 'structured' });
-      if (next) list.push(next);
-    });
     (Array.isArray(node?.display_resources) ? node.display_resources : []).forEach((item) => {
       const next = candidate(item?.src, { width: item?.config_width, height: item?.config_height, source: source || 'structured' });
       if (next) list.push(next);
     });
+    ['display_url', 'display_src', 'thumbnail_src', 'thumbnail_url', 'image_url'].forEach((key) => {
+      const known = list.find((item) => item.url === node?.[key]);
+      const thumbnail = /^thumbnail_/.test(key);
+      const resize = String(node?.[key] || '').match(/(?:^|[\/_])(?:s|p)(\d+)x(\d+)(?:[\/_.,?&]|$)/i);
+      const width = known?.width || (resize ? Number(resize[1]) : thumbnail ? 0 : node?.original_width || node?.dimensions?.width || node?.width);
+      const height = known?.height || (resize ? Number(resize[2]) : thumbnail ? 0 : node?.original_height || node?.dimensions?.height || node?.height);
+      const next = candidate(node?.[key], { width, height, source: source || 'structured' });
+      if (next) list.push(next);
+    });
     return sortImageCandidates(list);
+  }
+
+  function mergeMediaCandidates(previous, incoming) {
+    if (!previous) return incoming;
+    const images = sortImageCandidates([...(incoming?.imageCandidates || []), ...(previous.imageCandidates || [])]);
+    const videos = sortVideoCandidates([...(incoming?.videoCandidates || []), ...(previous.videoCandidates || [])]);
+    return { ...previous, ...incoming, originalMediaId: incoming?.originalMediaId || previous.originalMediaId, imageCandidates: images, videoCandidates: videos,
+      posterUrl: images[0]?.url || incoming?.posterUrl || previous.posterUrl || '' };
   }
 
   function videoCandidatesFromApi(node, source) {
@@ -221,9 +234,11 @@
     const bestVideo = pickBest(videos, 'video');
     const width = Number(node?.original_width || node?.dimensions?.width || bestVideo?.width || bestImage?.width) || 0;
     const height = Number(node?.original_height || node?.dimensions?.height || bestVideo?.height || bestImage?.height) || 0;
+    const originalMediaId = node?.pk == null ? text(node?.id, 80) : text(node.pk, 80);
     const id = idOf(node?.pk || node?.id) || text(node?.id, 80) || String(index);
     return {
       id,
+      originalMediaId,
       index,
       type,
       width,
@@ -253,6 +268,15 @@
     );
   }
 
+  function postCount(...values) {
+    for (const value of values) {
+      if (value === null || value === undefined || value === '' || typeof value === 'boolean') continue;
+      const number = Number(value);
+      if (Number.isSafeInteger(number) && number >= 0) return number;
+    }
+    return null;
+  }
+
   function makePost(node, extras) {
     if (!isMediaNode(node) && !sidecarNodes(node)) return null;
     const children = sidecarNodes(node);
@@ -279,6 +303,9 @@
       title: postTitle(caption, shortcode || id),
       caption,
       publishTime: unixTime(node.taken_at || node.taken_at_timestamp || node.device_timestamp),
+      views: postCount(node.play_count, node.ig_play_count, node.video_view_count, node.view_count, node.video_play_count),
+      likes: postCount(node.like_count, node.edge_media_preview_like?.count, node.edge_liked_by?.count),
+      comments: postCount(node.comment_count, node.edge_media_to_parent_comment?.count, node.edge_media_to_comment?.count),
       kind: kind === 'carousel' || valid.length > 1 ? (kind === 'reel' ? 'reel' : valid.length > 1 ? 'carousel' : kind) : kind,
       author,
       authors: [author, ...(Array.isArray(node.coauthor_producers) ? node.coauthor_producers : []).map((user) => authorFrom({ user }))].filter((item, index, list) => item.username && list.findIndex((other) => other.username.toLowerCase() === item.username.toLowerCase()) === index),
@@ -309,14 +336,96 @@
     const ext = match ? match[0] : '';
     const base = ext ? raw.slice(0, -ext.length) : raw;
     if (new RegExp('[-_ ]0*' + Number(index) + '$').test(base)) return filename;
-    return base.replace(/[. ]+$/g, '') + ' - ' + padIndex(index, total) + ext;
+    const stem = base.replace(/[. ]+$/g, '');
+    const separator = /\s/.test(stem) ? ' - ' : '-';
+    return stem + separator + padIndex(index, total) + ext;
+  }
+
+  function pathSegment(value, limit) {
+    const clean = text(value, limit || 80)
+      .replace(/[\\/<>:"|?*\x00-\x1f]/g, '_')
+      .replace(/[. ]+$/g, '');
+    if (!clean || clean === '.' || clean === '..') return '';
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clean)) return '_' + clean;
+    return clean;
+  }
+
+  function mediaTypeFolder(post) {
+    if (post?.kind === 'reel') return 'Reels';
+    if (post?.kind === 'story') return 'Stories';
+    if (post?.kind === 'highlight') return 'Highlights';
+    if (post?.kind === 'carousel' || (post?.media?.length || 0) > 1) return 'Carousels';
+    if (post?.media?.[0]?.type === 'video') return 'Videos';
+    return 'Images';
+  }
+
+  function publishYearMonth(post) {
+    const raw = String(post?.publishTime || '').slice(0, 7);
+    return /^\d{4}-\d{2}$/.test(raw) ? raw : 'unknown-date';
   }
 
   function folderPrefix(prefs, post) {
-    const parts = [];
-    if (prefs?.creatorFolders && post?.author?.username) parts.push(text(post.author.username, 60));
-    if (prefs?.carouselFolders && (post?.media?.length || 0) > 1) parts.push(text(post.shortcode || post.id, 40));
-    return parts.length ? ('Instagram Downloads/' + parts.join('/') + '/') : '';
+    const layout = String(prefs?.folderLayout || 'flat');
+    const author = pathSegment(post?.author?.username || post?.author?.displayName, 60);
+    const shortcode = pathSegment(post?.shortcode || post?.id, 40);
+    const multi = (post?.media?.length || 0) > 1;
+    const custom = String(prefs?.directoryTemplate || '').trim();
+    let parts = [];
+    if (custom) {
+      if (/^[\\/]/.test(custom) || /^[a-zA-Z]:/.test(custom) || /(^|[\\/])\.\.([\\/]|$)/.test(custom)) return '';
+      const values = {
+        author: author || 'unknown',
+        username: author || 'unknown',
+        shortcode: shortcode || 'post',
+        id: shortcode || 'post',
+        type: mediaTypeFolder(post),
+        year: publishYearMonth(post).slice(0, 4),
+        month: publishYearMonth(post),
+        title: pathSegment(post?.title, 60) || 'media'
+      };
+      const rendered = custom
+        .replace(/\{([a-zA-Z]+)\}/g, (_, token) => values[token] || '')
+        .replace(/\\/g, '/');
+      if (/(^|\/)\.\.(\/|$)/.test(rendered) || rendered.startsWith('/')) return '';
+      parts = rendered.split('/').map((part) => pathSegment(part, 80)).filter(Boolean);
+      if (!parts.length) return '';
+    } else if (layout === 'author') {
+      if (author) parts = ['Instagram', author];
+    } else if (layout === 'author-type') {
+      if (author) parts = ['Instagram', author, mediaTypeFolder(post)];
+    } else if (layout === 'author-month') {
+      if (author) parts = ['Instagram', author, publishYearMonth(post)];
+    } else if (layout === 'author-shortcode' || layout === 'archive') {
+      if (author && shortcode) parts = ['Instagram', author, shortcode];
+      else if (author) parts = ['Instagram', author];
+    } else if (prefs?.creatorFolders || prefs?.carouselFolders) {
+      if (prefs.creatorFolders && author) parts.push(author);
+      if (prefs.carouselFolders && multi && shortcode) parts.push(shortcode);
+      if (parts.length) parts.unshift('Instagram');
+    }
+    if (!custom && layout !== 'flat' && layout !== 'author-shortcode' && layout !== 'archive'
+      && prefs?.carouselFolders !== false && multi && shortcode && parts.length
+      && !parts.includes(shortcode)) {
+      parts.push(shortcode);
+    }
+    return parts.length ? parts.join('/') + '/' : '';
+  }
+
+  function postDownloadFilename(prefs, post, filename, index, template) {
+    const prefix = folderPrefix(prefs, post);
+    const match = String(filename).match(/\.([a-z0-9]{1,8})$/i);
+    const ext = match ? match[0] : '';
+    const base = ext ? String(filename).slice(0, -ext.length) : String(filename);
+    const total = post?.media?.length || 1;
+    const forceIndex = total > 1 && base.length + ext.length > 200 - prefix.length;
+    const reserve = total > 1 && (!templateHasIndex(template) || forceIndex) ? 3 + padIndex(index, total).length : 0;
+    const room = Math.max(1, 200 - prefix.length - ext.length - reserve);
+    let shortened = '';
+    for (const char of base) {
+      if (shortened.length + char.length > room) break;
+      shortened += char;
+    }
+    return prefix + withAutoIndex((shortened.replace(/[. ]+$/g, '') || 'media') + ext, index, total, forceIndex ? '' : template);
   }
 
   function collectFromJson(data, into, extras) {
@@ -355,7 +464,12 @@
           const previous = posts.get(key);
           const score = (item) => (item?.media?.length || 0) * 10
             + (item?.media || []).reduce((total, media) => total + (media.videoCandidates?.length || 0) * 3 + (media.imageCandidates?.length || 0), 0);
-          if (!previous || score(post) > score(previous)) posts.set(key, post);
+          if (!previous) posts.set(key, post);
+          else {
+            const media = (post.media || []).map((item) => mergeMediaCandidates(previous.media?.find((old) => old.id === item.id || old.index === item.index), item));
+            (previous.media || []).forEach((item) => { if (!media.some((next) => next.id === item.id || next.index === item.index)) media.push(item); });
+            posts.set(key, { ...(score(post) > score(previous) ? post : previous), views: post.views ?? previous.views, likes: post.likes ?? previous.likes, comments: post.comments ?? previous.comments, media: media.sort((a, b) => a.index - b.index) });
+          }
         }
       }
       const user = node.user || node.owner;
@@ -397,30 +511,116 @@
     return payloads;
   }
 
+  function isInstagramHost(hostname) {
+    const host = String(hostname || '').toLowerCase();
+    return host === 'instagram.com' || host === 'www.instagram.com';
+  }
+
+  function decodePathSegment(value) {
+    try { return decodeURIComponent(String(value || '')); }
+    catch (_) { return ''; }
+  }
+
+  function isUsername(value) {
+    return /^[A-Za-z0-9._]{1,30}$/.test(String(value || ''));
+  }
+
+  function isShortcode(value) {
+    return /^[A-Za-z0-9_-]{5,64}$/.test(String(value || ''));
+  }
+
+  function isStoryId(value) {
+    return /^[A-Za-z0-9_-]{1,64}$/.test(String(value || ''));
+  }
+
+  function storyIdentityMatch(story, storyId) {
+    const target = String(storyId || '');
+    if (!target) return false;
+    if (String(story?.id || '') === target) return true;
+    if (String(story?.shortcode || '') === target) return true;
+    const media = Array.isArray(story?.media) ? story.media : [];
+    return media.some((item) => String(item?.id || '') === target);
+  }
+
   function routeFromUrl(href) {
+    const raw = String(href || '');
     let url;
-    try { url = new URL(String(href || ''), 'https://www.instagram.com/'); } catch (_) { return { kind: 'unsupported', url: String(href || '') }; }
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const parts = path.split('/').filter(Boolean);
-    if (parts.length >= 3 && !['p', 'reel', 'reels', 'stories', 'explore'].includes(parts[0])
-      && (parts[1] === 'p' || parts[1] === 'reel' || parts[1] === 'reels')) {
-      return { kind: parts[1] === 'p' ? 'post' : 'reel', shortcode: parts[2], username: decodeURIComponent(parts[0]), url: url.href };
+    try { url = new URL(raw, 'https://www.instagram.com/'); }
+    catch (_) { return { kind: 'unsupported', reason: 'invalidUrl', url: raw }; }
+    if (!isInstagramHost(url.hostname)) {
+      return { kind: 'unsupported', reason: 'invalidHost', url: raw };
     }
-    if (parts[0] === 'p' && parts[1]) return { kind: 'post', shortcode: parts[1], url: url.href };
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const parts = path.split('/').filter(Boolean).map((part) => decodePathSegment(part));
+    if (parts.some((part) => !part)) {
+      return { kind: 'unsupported', reason: 'invalidPath', url: url.href };
+    }
+    if (parts.length >= 3 && isUsername(parts[0])
+      && (parts[1] === 'p' || parts[1] === 'reel' || parts[1] === 'reels')
+      && isShortcode(parts[2])) {
+      return {
+        kind: parts[1] === 'p' ? 'post' : 'reel',
+        shortcode: parts[2],
+        username: parts[0],
+        url: url.href
+      };
+    }
+    if (parts[0] === 'p' && isShortcode(parts[1])) {
+      return { kind: 'post', shortcode: parts[1], url: url.href };
+    }
     if ((parts[0] === 'reel' || parts[0] === 'reels' || parts[0] === 'tv') && parts[1] && parts[1] !== 'audio') {
+      if (!isShortcode(parts[1])) return { kind: 'unsupported', reason: 'invalidShortcode', url: url.href };
       return { kind: 'reel', shortcode: parts[1], url: url.href };
     }
-    if (parts[0] === 'stories' && parts[1]) {
-      return { kind: 'story', username: decodeURIComponent(parts[1]), storyId: parts[2] || '', url: url.href };
+    if (parts[0] === 'stories') {
+      if (parts[1] === 'highlights') {
+        const highlightId = parts[2] || '';
+        if (highlightId && !isStoryId(highlightId)) {
+          return { kind: 'unsupported', reason: 'invalidHighlight', url: url.href };
+        }
+        return { kind: 'highlight', highlightId, url: url.href };
+      }
+      if (!parts[1] || !isUsername(parts[1])) {
+        return { kind: 'unsupported', reason: 'invalidStory', url: url.href };
+      }
+      const storyId = parts[2] || '';
+      if (storyId && !isStoryId(storyId)) {
+        return { kind: 'unsupported', reason: 'invalidStory', url: url.href };
+      }
+      return { kind: 'story', username: parts[1], storyId, url: url.href };
     }
-    if (['explore', 'accounts', 'direct', 'live', 'reels'].includes(parts[0]) && !parts[1]) {
-      return { kind: parts[0] === 'reels' || parts[0] === 'explore' ? 'feed' : 'unsupported', url: url.href };
+    if (parts[0] === 'reels' && !parts[1]) return { kind: 'feed', url: url.href };
+    if (parts[0] === 'explore') {
+      if (!parts[1]) return { kind: 'explore', url: url.href };
+      if (parts[1] === 'tags' && parts[2]) return { kind: 'explore', tag: parts[2], url: url.href };
+      return { kind: 'explore', url: url.href };
+    }
+    if (['accounts', 'direct', 'live', 'about', 'legal', 'privacy', 'nametag'].includes(parts[0])) {
+      return { kind: 'unsupported', reason: parts[0], url: url.href };
     }
     if (!parts.length) return { kind: 'feed', url: url.href };
-    if (['p', 'reel', 'reels', 'stories', 'explore', 'accounts', 'direct', 'about', 'legal'].includes(parts[0])) {
-      return { kind: 'unsupported', url: url.href };
+    if (['p', 'reel', 'reels', 'stories', 'tv'].includes(parts[0])) {
+      return { kind: 'unsupported', reason: 'incompletePath', url: url.href };
     }
-    return { kind: 'profile', username: decodeURIComponent(parts[0]), url: url.href };
+    if (!isUsername(parts[0])) {
+      return { kind: 'unsupported', reason: 'invalidUsername', url: url.href };
+    }
+    const section = parts[1] || '';
+    if (!section) return { kind: 'profile', category: 'posts', username: parts[0], url: url.href };
+    if (section === 'reels' && parts.length === 2) {
+      return { kind: 'profile', category: 'reels', username: parts[0], url: url.href };
+    }
+    if (section === 'saved') {
+      return { kind: 'profile', category: 'saved', username: parts[0], url: url.href };
+    }
+    if (section === 'tagged') {
+      return { kind: 'profile', category: 'tagged', username: parts[0], url: url.href };
+    }
+    if (section === 'highlights') {
+      const highlightId = parts[2] || '';
+      return { kind: 'highlight', username: parts[0], highlightId, url: url.href };
+    }
+    return { kind: 'unsupported', reason: section || 'unsupported', url: url.href };
   }
 
   function snapshotFromCollected(route, collected) {
@@ -437,23 +637,71 @@
     }
     if (route.kind === 'story') {
       const matched = stories.filter((item) => !route.username || item.author?.username?.toLowerCase() === route.username.toLowerCase());
-      const current = matched.find((item) => !route.storyId || item.id === route.storyId || item.media?.[0]?.id === route.storyId) || matched[0] || null;
-      return { kind: 'story', url: route.url, post: current, stories: matched, creator: current?.author || creator };
+      if (route.storyId) {
+        const current = matched.find((item) => storyIdentityMatch(item, route.storyId)) || null;
+        if (!current) {
+          return {
+            kind: 'story',
+            url: route.url,
+            reason: 'identityMismatch',
+            post: null,
+            stories: matched,
+            creator
+          };
+        }
+        return { kind: 'story', url: route.url, post: current, stories: matched, creator: current.author || creator };
+      }
+      return {
+        kind: 'story',
+        url: route.url,
+        reason: 'unrecognized',
+        post: null,
+        stories: matched,
+        creator
+      };
+    }
+    if (route.kind === 'highlight') {
+      const matched = stories.filter((item) => {
+        if (route.highlightId && item.highlightId && String(item.highlightId) !== String(route.highlightId)) return false;
+        return true;
+      }).map((item) => ({ ...item, kind: 'highlight', highlightId: item.highlightId || route.highlightId || '' }));
+      if (route.highlightId) {
+        const exact = matched.find((item) => storyIdentityMatch(item, route.highlightId)) || null;
+        if (!exact) {
+          return { kind: 'highlight', highlightId: route.highlightId, url: route.url, reason: 'identityMismatch', post: null, stories: matched, creator };
+        }
+        return {
+          kind: 'highlight',
+          highlightId: route.highlightId,
+          url: route.url,
+          post: exact,
+          stories: matched,
+          creator: exact.author || creator
+        };
+      }
+      return { kind: 'highlight', url: route.url, post: null, reason: 'unrecognized', stories: matched, creator };
+    }
+    if (route.kind === 'explore') {
+      return { kind: 'explore', url: route.url, post: null, reason: 'unrecognized', creator, stories: [], posts };
     }
     if (route.kind === 'profile') {
+      const category = ['reels', 'saved', 'tagged'].includes(route.category) ? route.category : 'posts';
+      const filtered = category === 'tagged' || category === 'saved'
+        ? posts
+        : posts.filter((item) => item.author?.username?.toLowerCase() === String(route.username || '').toLowerCase());
       return {
         kind: 'profile',
+        category,
         url: route.url,
         creator: creator || { username: route.username, displayName: route.username, id: '', avatar: '' },
-        posts: posts.filter((item) => item.author?.username?.toLowerCase() === String(route.username || '').toLowerCase()),
+        posts: filtered,
         stories: []
       };
     }
     if (route.kind === 'feed') {
-      const post = posts[0] || null;
-      return { kind: 'feed', url: route.url, post, creator: post?.author || creator, stories: [] };
+      return { kind: 'feed', url: route.url, post: null, reason: 'unrecognized', creator, stories: [] };
     }
-    return { kind: 'unsupported', url: route.url, reason: 'unsupported', post: null, creator, stories: [] };
+    return { kind: 'unsupported', url: route.url, reason: route.reason || 'unsupported', post: null, creator, stories: [] };
   }
 
   function filterTimelineAds(payload, directTimeline) {
@@ -502,6 +750,7 @@
     authorFrom,
     pickBest,
     sortImageCandidates,
+    mergeMediaCandidates,
     sortVideoCandidates,
     makePost,
     makeMediaItem,
@@ -509,11 +758,15 @@
     padIndex,
     templateHasIndex,
     withAutoIndex,
+    pathSegment,
     folderPrefix,
+    postDownloadFilename,
     collectFromJson,
     parseHtmlPayloads,
     routeFromUrl,
     snapshotFromCollected,
+    storyIdentityMatch,
+    isInstagramHost,
     STATIC_HINT
   };
 

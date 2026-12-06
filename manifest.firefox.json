@@ -2,11 +2,10 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "__MSG_extDesc__",
   "permissions": [
     "activeTab",
-    "scripting",
     "storage",
     "downloads"
   ],
@@ -14,8 +13,7 @@
     "https://www.instagram.com/*",
     "https://*.instagram.com/*",
     "https://*.cdninstagram.com/*",
-    "https://*.fbcdn.net/*",
-    "http://124.222.62.190:8081/*"
+    "https://*.fbcdn.net/*"
   ],
   "background": {
     "scripts": [
@@ -55,9 +53,10 @@
         "shared/dom.js",
         "shared/debug-flag.js",
         "shared/debug.js",
-        "shared/remote-content.js",
+        "shared/local-config.js",
         "shared/theme.js",
         "shared/settings.js",
+        "shared/zip-store.js",
         "shared/notice.js",
         "shared/rating.js",
         "shared/panel.js",
@@ -94,8 +93,14 @@
     {
       "resources": [
         "icons/icon48.png",
+        "icons/related-tiktok.png",
+        "icons/related-facebook.png",
+        "icons/related-x.png",
         "icons/icon128.png",
-        "shared/themes.json"
+        "shared/themes.json",
+        "workbench/index.html",
+        "workbench/workbench.css",
+        "workbench/workbench.js"
       ],
       "matches": [
         "https://www.instagram.com/*",

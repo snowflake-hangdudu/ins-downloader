@@ -187,11 +187,42 @@ assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/reel/REEL99/').
 assert.equal(Model.snapshotFromCollected(Model.routeFromUrl('https://www.instagram.com/reel/OTHER1/'), collect({ item: reel })).post, null);
 assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/alice/123/').kind, 'story');
 assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/').kind, 'profile');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/').category, 'posts');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/reels/').kind, 'profile');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/reels/').category, 'reels');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/saved/').kind, 'profile');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/saved/').category, 'saved');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/tagged/').kind, 'profile');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/alice/tagged/').category, 'tagged');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/highlights/12345/').kind, 'highlight');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/stories/highlights/12345/').highlightId, '12345');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/explore/').kind, 'explore');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/live/abc/').kind, 'unsupported');
+const highlightMiss = Model.snapshotFromCollected(
+  Model.routeFromUrl('https://www.instagram.com/stories/highlights/999/'),
+  { posts: new Map(), stories: [{ id: '111', author: { username: 'alice' }, media: [{ id: 'm1', index: 1 }] }], creators: [] }
+);
+assert.equal(highlightMiss.post, null);
+assert.equal(highlightMiss.reason, 'identityMismatch');
+assert.equal(Model.routeFromUrl('https://evil.example/p/ABCDE1/').kind, 'unsupported');
+assert.equal(Model.routeFromUrl('https://www.instagram.com/%zz/').kind, 'unsupported');
 const staleProfile = collect({ item: singleImage });
 staleProfile.creators.push({ username: 'alice', displayName: 'Alice' });
 const otherProfile = Model.snapshotFromCollected(Model.routeFromUrl('https://www.instagram.com/bob/'), staleProfile);
 assert.equal(otherProfile.creator.username, 'bob');
 assert.equal(otherProfile.posts.length, 0);
+
+const storyRouteOld = Model.routeFromUrl('https://www.instagram.com/stories/storyuser/new/');
+const storyCollected = collect({ reels_media: [{ user: { username: 'storyuser' }, items: [storyImage, storyVideo] }] });
+const mismatchedStory = Model.snapshotFromCollected(storyRouteOld, storyCollected);
+assert.equal(mismatchedStory.post, null, 'story id must not fall back to the first item');
+assert.equal(mismatchedStory.reason, 'identityMismatch');
+const matchedStory = Model.snapshotFromCollected(Model.routeFromUrl('https://www.instagram.com/stories/storyuser/666/'), storyCollected);
+assert.equal(matchedStory.post?.id, '666');
+const storyWithoutId = Model.snapshotFromCollected(Model.routeFromUrl('https://www.instagram.com/stories/storyuser/'), storyCollected);
+assert.equal(storyWithoutId.post, null, 'story without id must not auto-select the first item');
+const feedSnapshot = Model.snapshotFromCollected(Model.routeFromUrl('https://www.instagram.com/'), collect({ item: singleImage }));
+assert.equal(feedSnapshot.post, null, 'feed must not default to the first collected post');
 
 console.log('instagram parse fixtures, quality pick, carousel order, filename index and routes passed');
 
