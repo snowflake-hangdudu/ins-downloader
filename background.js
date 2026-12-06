@@ -812,6 +812,10 @@ function downloadKeyOf(input) {
 
 function sameMediaItem(left, right) {
   if (!left || !right) return false;
+  const leftScope = String(left.scopeKey || '');
+  const rightScope = String(right.scopeKey || '');
+  if (leftScope && rightScope && leftScope !== rightScope) return false;
+  if ((leftScope.startsWith('ig:') && !rightScope.startsWith('ig:')) || (rightScope.startsWith('ig:') && !leftScope.startsWith('ig:'))) return false;
   if (left.downloadKey && right.downloadKey) return left.downloadKey === right.downloadKey;
   return downloadKeyOf(left) === downloadKeyOf(right);
 }
@@ -1166,6 +1170,7 @@ async function schedule() {
         const finalFilename = safeFilename(task.filename, task);
         const requestUrl = downloadRequestUrl(task.url);
         task.requestUrl = requestUrl;
+        task.launchState = 'armed';
         task.updatedAt = now();
         rememberRequestedFilename(requestUrl, finalFilename);
         await save({ tasks: state.tasks });
@@ -1205,6 +1210,7 @@ async function schedule() {
           return;
         }
         task.downloadId = downloadId;
+        task.launchState = 'bound';
         task.updatedAt = now();
         await save({ tasks: state.tasks });
         notify();
@@ -1691,8 +1697,22 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
           merged.maxConcurrentDownloads = n === 2 || n === 3 ? n : 1;
           continue;
         }
-        if (typeof patch[key] === 'boolean' || typeof patch[key] === 'string' || typeof patch[key] === 'number') {
-          merged[key] = patch[key];
+        const booleanKeys = new Set(['creatorFolders', 'carouselFolders', 'saveMetadata', 'zipPackaging', 'validateMedia', 'keepOriginalImages', 'skipDownloaded', 'recordHistory', 'showFloatingButton', 'hideAds']);
+        if (booleanKeys.has(key)) {
+          if (typeof patch[key] === 'boolean') merged[key] = patch[key];
+          continue;
+        }
+        if (key === 'panelLayout' && ['auto', 'standard', 'compact'].includes(patch[key])) {
+          merged.panelLayout = patch[key];
+          continue;
+        }
+        if (key === 'imageQuality' && ['highest', 'display'].includes(patch[key])) {
+          merged.imageQuality = patch[key];
+          continue;
+        }
+        if (key === 'downloadLocation' && ['default', 'ask'].includes(patch[key])) {
+          merged.downloadLocation = patch[key];
+          continue;
         }
       }
       merged.revision = (Number(state.settings?.revision) || 0) + 1;
@@ -1839,13 +1859,17 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     if (type === 'INSTAGRAM_DL_HISTORY_CLEAR') { state.history = []; await save({ history: state.history }); notify('history'); return { ok: true }; }
     if (type === 'INSTAGRAM_DL_HISTORY_DELETE') {
       const id = text(message.id, 180);
-      if (!id) throw new Error(await t('invalidAction'));
+      const attemptId = text(message.attemptId, 120);
+      if (!id && !attemptId) throw new Error(await t('invalidAction'));
       const before = state.history.length;
-      state.history = state.history.filter((item) => item.id !== id);
+      state.history = state.history.filter((item) => {
+        if (attemptId) return item.attemptId !== attemptId;
+        return item.id !== id;
+      });
       if (state.history.length === before) return { ok: false, errorCode: 'not_found' };
       await save({ history: state.history });
       notify('history');
-      return { ok: true, removed: id };
+      return { ok: true, removed: attemptId || id };
     }
     if (type === 'INSTAGRAM_DL_OPEN_DOWNLOAD_SETTINGS') {
       const store = DownloaderKit.runtime.detectStore();
@@ -1862,7 +1886,10 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     if (type === 'INSTAGRAM_DL_DATA_CLEAR') {
       const scope = message.scope;
       if (!['history', 'tasks', 'all'].includes(scope)) throw new Error(await t('invalidClearScope'));
-      if (scope === 'all') await clearResourceCache();
+      if (scope === 'all') {
+        await clearResourceCache();
+        await downloadIndexReset('').catch(() => {});
+      }
       if (scope === 'history' || scope === 'all') state.history = [];
       if (scope === 'tasks' || scope === 'all') {
         await Promise.all(state.tasks

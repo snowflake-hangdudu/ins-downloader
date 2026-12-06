@@ -373,14 +373,15 @@
     let parts = [];
     if (custom) {
       if (/^[\\/]/.test(custom) || /^[a-zA-Z]:/.test(custom) || /(^|[\\/])\.\.([\\/]|$)/.test(custom)) return '';
+      const stamp = publishYearMonth(post);
       const values = {
         author: author || 'unknown',
         username: author || 'unknown',
         shortcode: shortcode || 'post',
         id: shortcode || 'post',
         type: mediaTypeFolder(post),
-        year: publishYearMonth(post).slice(0, 4),
-        month: publishYearMonth(post),
+        year: stamp === 'unknown-date' ? 'unknown-date' : stamp.slice(0, 4),
+        month: stamp,
         title: pathSegment(post?.title, 60) || 'media'
       };
       const rendered = custom

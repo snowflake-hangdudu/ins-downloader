@@ -536,6 +536,11 @@
           epoch: job.epoch,
           requestId: job.requestId,
           post: result?.post || null,
+          target: {
+            shortcode: job.post?.shortcode || '',
+            pageUrl: job.post?.pageUrl || '',
+            kind: job.post?.kind || ''
+          },
           ok: result?.ok === true,
           errorCode: result?.errorCode || '',
           status: result?.status || 0

@@ -378,43 +378,64 @@
     return { row, actions, main };
   }
 
+  function uniqueRecords(items, status, since) {
+    const seen = new Set();
+    let count = 0;
+    items.forEach((item) => {
+      if (status && item.status !== status) return;
+      const at = Number(item.downloadedAt || item.time || item.updatedAt) || 0;
+      if (since && at < since) return;
+      const key = String(item.attemptId || '') || (String(item.id || '') + ':' + String(item.downloadKey || item.mediaId || ''));
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      count += 1;
+    });
+    return { count, seen };
+  }
+
   function renderOverview() {
     const todayStart = startOfToday();
     const speedBps = state.tasks
       .filter((task) => task.status === 'downloading')
       .reduce((sum, task) => sum + (Number(task.speedBps) || 0), 0);
-    const todayCompleted = state.history.filter((item) => {
-      if (item.status !== 'completed') return false;
-      return (Number(item.downloadedAt || item.time) || 0) >= todayStart;
-    }).length + state.tasks.filter((task) => {
-      if (task.status !== 'completed') return false;
-      return (Number(task.downloadedAt || task.updatedAt || task.time) || 0) >= todayStart;
-    }).length;
+    const historyDone = uniqueRecords(state.history, 'completed');
+    const historyFail = uniqueRecords(state.history, 'failed');
+    const taskDone = uniqueRecords(state.tasks.filter((task) => !historyDone.seen.has(String(task.attemptId || task.id || ''))), 'completed');
+    const taskFail = uniqueRecords(state.tasks.filter((task) => !historyFail.seen.has(String(task.attemptId || task.id || ''))), 'failed');
+    const today = uniqueRecords(state.history, 'completed', todayStart);
     const counts = {
-      downloading: state.tasks.filter((task) => task.status === 'downloading' || task.status === 'resolving').length,
-      waiting: state.tasks.filter((task) => task.status === 'waiting' || task.status === 'paused').length,
-      completed: state.tasks.filter((task) => task.status === 'completed').length + state.history.filter((item) => item.status === 'completed').length,
-      failed: state.tasks.filter((task) => task.status === 'failed').length + state.history.filter((item) => item.status === 'failed').length,
-      today: todayCompleted,
+      downloading: state.tasks.filter((task) => task.status === 'downloading').length,
+      resolving: state.tasks.filter((task) => task.status === 'resolving').length,
+      waiting: state.tasks.filter((task) => task.status === 'waiting').length,
+      paused: state.tasks.filter((task) => task.status === 'paused').length,
+      completed: historyDone.count + taskDone.count,
+      failed: historyFail.count + taskFail.count,
+      today: today.count,
       speed: formatSpeed(speedBps, true)
     };
     const stats = $('overview-stats');
     stats.replaceChildren();
     [
-      ['wbStatDownloading', counts.downloading, 'tasks'],
-      ['wbStatWaiting', counts.waiting, 'tasks'],
-      ['wbStatToday', counts.today, 'history'],
-      ['wbStatCompleted', counts.completed, 'history'],
-      ['wbStatFailed', counts.failed, 'history'],
-      ['wbStatSpeed', counts.speed, 'tasks']
-    ].forEach(([key, value, route]) => {
+      ['wbStatDownloading', counts.downloading + (counts.resolving ? counts.resolving : 0), 'tasks', 'downloading'],
+      ['wbStatWaiting', counts.waiting, 'tasks', 'waiting'],
+      ['wbStatToday', counts.today, 'history', ''],
+      ['wbStatCompleted', counts.completed, 'history', ''],
+      ['wbStatFailed', counts.failed, 'history', ''],
+      ['wbStatSpeed', counts.speed, 'tasks', 'downloading']
+    ].forEach(([key, value, route, filter]) => {
       const card = document.createElement('button');
       card.type = 'button';
       card.className = 'wb-stat-card wb-stat-card-btn';
-      card.addEventListener('click', () => setHash(route));
+      card.addEventListener('click', () => {
+        if (route === 'tasks' && filter) state.taskFilter = filter;
+        setHash(route);
+      });
       const label = document.createElement('span');
       label.className = 'label';
-      label.textContent = t(key);
+      const extra = key === 'wbStatWaiting' && counts.paused
+        ? (' · ' + counts.paused + ' ' + (t('statusPaused') || 'paused'))
+        : (key === 'wbStatDownloading' && counts.resolving ? (' · ' + counts.resolving + ' ' + (t('statusResolving') || 'resolving')) : '');
+      label.textContent = t(key) + extra;
       const num = document.createElement('span');
       num.className = 'value';
       num.textContent = String(value);
@@ -685,7 +706,7 @@
         if (!confirm(t('confirmDeleteHistory') || 'Delete this history record only (files on disk are kept)?')) return;
         del.disabled = true;
         try {
-          await send('INSTAGRAM_DL_HISTORY_DELETE', { id: item.id });
+          await send('INSTAGRAM_DL_HISTORY_DELETE', { id: item.id, attemptId: item.attemptId || '' });
           await refreshData();
         } catch (error) {
           alert(error.message || t('actionFailed'));
@@ -893,8 +914,10 @@
   function pickMediaUrl(media, preferVideo) {
     const video = Array.isArray(media?.videoCandidates) ? media.videoCandidates : [];
     const image = Array.isArray(media?.imageCandidates) ? media.imageCandidates : [];
-    const list = preferVideo || media?.type === 'video' ? (video.length ? video : image) : (image.length ? image : video);
-    return list.find((candidate) => /^https:\/\//i.test(candidate?.url)) || null;
+    const videoHit = video.find((candidate) => /^https:\/\//i.test(candidate?.url));
+    const imageHit = image.find((candidate) => /^https:\/\//i.test(candidate?.url));
+    if (media?.type === 'video' || preferVideo) return videoHit || null;
+    return imageHit || null;
   }
 
   async function resolveAndQueueItem(item) {
@@ -911,7 +934,7 @@
     post.media.forEach((media, index) => {
       const resource = pickMediaUrl(media, media.type === 'video');
       if (!resource?.url) return;
-      const backups = [...(media.videoCandidates || []), ...(media.imageCandidates || [])]
+      const backups = (media.type === 'video' ? (media.videoCandidates || []) : (media.imageCandidates || []))
         .map((candidate) => candidate.url)
         .filter((url) => url && url !== resource.url)
         .slice(0, 8);
@@ -926,14 +949,22 @@
         type: media.type === 'video' ? 'video' : 'image',
         author: post.author?.username || item.author || '',
         title: post.title || item.title || item.shortcode,
+        caption: post.caption || '',
+        publishTime: post.publishTime || '',
         pageUrl: post.pageUrl || item.url,
         url: resource.url,
         backupUrls: backups,
         format: media.type === 'video' ? 'mp4' : 'jpg',
+        filename: (post.title || item.shortcode || 'instagram') + (media.type === 'video' ? '.mp4' : '.jpg'),
         coverUrl: media.posterUrl || '',
         width: resource.width || media.width || 0,
         height: resource.height || media.height || 0,
         queue: 'current',
+        scopeKey: post.scopeKey || item.scopeKey || '',
+        recordHistory: state.settings.recordHistory !== false,
+        saveAs: state.settings.downloadLocation === 'ask',
+        saveMetadata: state.settings.saveMetadata === true,
+        clientRequestId: 'wb-batch-' + (item.shortcode || index),
         forceDuplicate: false
       });
     });
@@ -993,16 +1024,25 @@
   }
 
   async function saveSettings(patch) {
-    const result = await send('INSTAGRAM_DL_SETTINGS_UPDATE', {
+    const result = await DownloaderKit.runtime.sendMessage({
+      type: 'INSTAGRAM_DL_SETTINGS_UPDATE',
       patch,
       expectedRevision: state.settings.revision
-    }).catch(async () => {
-      const next = { ...state.settings, ...patch, revision: (Number(state.settings.revision) || 0) + 1 };
-      await storageSet({ [SETTINGS_KEY]: next });
-      return { ok: true, settings: next };
-    });
+    }, EXT);
+    if (result?.ok === false && result.errorCode === 'revision_conflict') {
+      state.settings = { ...DEFAULT_SETTINGS, ...(result.settings || {}) };
+      const retry = await DownloaderKit.runtime.sendMessage({
+        type: 'INSTAGRAM_DL_SETTINGS_UPDATE',
+        patch,
+        expectedRevision: state.settings.revision
+      }, EXT);
+      if (retry?.ok === false) throw new Error(retry.error || t('actionFailed'));
+      if (retry?.settings) state.settings = { ...DEFAULT_SETTINGS, ...retry.settings };
+      return state.settings;
+    }
+    if (result?.ok === false) throw new Error(result?.error || t('actionFailed'));
     if (result?.settings) state.settings = { ...DEFAULT_SETTINGS, ...result.settings };
-    else state.settings = { ...state.settings, ...patch };
+    else throw new Error(t('actionFailed'));
     return state.settings;
   }
 
@@ -1379,16 +1419,35 @@
   }
 
   async function refreshData() {
-    const [queue, historyResult, stored] = await Promise.all([
-      send('INSTAGRAM_DL_QUEUE_LIST').catch(() => ({ tasks: [] })),
-      send('INSTAGRAM_DL_HISTORY_LIST').catch(() => ({ history: [] })),
-      storageGet([SETTINGS_KEY, CREATORS_KEY]).catch(() => ({}))
-    ]);
-    state.tasks = Array.isArray(queue.tasks) ? queue.tasks : [];
-    state.history = Array.isArray(historyResult.history) ? historyResult.history : [];
-    state.settings = { ...DEFAULT_SETTINGS, ...(stored?.[SETTINGS_KEY] || {}) };
-    state.creators = creatorsFromSources(stored?.[CREATORS_KEY], state.history);
+    try {
+      const [queue, historyResult, stored] = await Promise.all([
+        send('INSTAGRAM_DL_QUEUE_LIST'),
+        send('INSTAGRAM_DL_HISTORY_LIST'),
+        storageGet([SETTINGS_KEY, CREATORS_KEY])
+      ]);
+      state.tasks = Array.isArray(queue.tasks) ? queue.tasks : [];
+      state.history = Array.isArray(historyResult.history) ? historyResult.history : [];
+      state.settings = { ...DEFAULT_SETTINGS, ...(stored?.[SETTINGS_KEY] || {}) };
+      state.creators = creatorsFromSources(stored?.[CREATORS_KEY], state.history);
+      state.loadError = '';
+    } catch (error) {
+      state.loadError = error?.message || t('actionFailed');
+    }
     render();
+    if (state.loadError) {
+      const bar = document.querySelector('.wb-main');
+      let note = document.getElementById('wb-load-error');
+      if (!note && bar) {
+        note = document.createElement('p');
+        note.id = 'wb-load-error';
+        note.className = 'wb-meta';
+        note.setAttribute('role', 'status');
+        bar.prepend(note);
+      }
+      if (note) note.textContent = (t('loadFailed') || 'Could not refresh. Showing the last data.') + ' ' + state.loadError;
+    } else {
+      document.getElementById('wb-load-error')?.remove();
+    }
   }
 
   async function openThemePopover() {
@@ -1549,13 +1608,24 @@
       let failed = 0;
       let skipped = 0;
       let stopped = false;
+      try {
       for (let i = 0; i < selected.length; i += 1) {
         if (state.batchStop) {
           stopped = true;
           break;
         }
         $('batch-status').textContent = t('wbResolveProgress', { current: i + 1, total: selected.length });
-        const result = await resolveAndQueueItem(selected[i]);
+        let result = { status: 'failed' };
+        try {
+          result = await resolveAndQueueItem(selected[i]);
+        } catch (error) {
+          result = { status: 'failed', error: error?.message || '' };
+        }
+        if (state.batchStop) {
+          stopped = true;
+          if (result.status === 'added') added += result.added || 1;
+          break;
+        }
         if (result.status === 'added') added += result.added || 1;
         else if (result.status === 'skipped') skipped += 1;
         else {
@@ -1563,12 +1633,14 @@
           if (selected[i].url) state.batchFailedUrls.push(selected[i].url);
         }
       }
+      } finally {
+        btn.disabled = false;
+        if (stopBtn) stopBtn.hidden = true;
+        state.batchStop = false;
+      }
       $('batch-status').textContent = stopped
         ? t('wbBatchStopped', { added, failed, skipped })
         : t('wbBatchDone', { added, failed, skipped });
-      state.batchStop = false;
-      btn.disabled = false;
-      if (stopBtn) stopBtn.hidden = true;
       renderBatch();
       await refreshData();
     });

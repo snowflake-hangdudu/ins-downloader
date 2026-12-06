@@ -1054,7 +1054,8 @@
   }
   async function completedKeys() {
     const history = await getHistory().catch(() => []);
-    return new Set(history.filter((item) => item.status === 'completed').map((item) => item.downloadKey || Model.downloadKey(item.postId, item)));
+    const scope = activeScopeKey;
+    return new Set(history.filter((item) => item.status === 'completed' && (!scope || item.scopeKey === scope)).map((item) => item.downloadKey || Model.downloadKey(item.postId, item)));
   }
   async function enqueueAsZip(post, items) {
     if (!DownloaderKit.zipStore?.toBlob) return null;
@@ -2115,7 +2116,7 @@
         if (event.data.type !== 'RESOLVE_RESULT') return;
         received += 1;
         const code = String(event.data.errorCode || '');
-        const shortcode = event.data.post?.shortcode || '';
+        const shortcode = event.data.target?.shortcode || event.data.post?.shortcode || '';
         if (shortcode && event.data.ok !== false) resolved.add(shortcode);
         if (code === 'access_denied' || code === 'login_required' || code === 'rate_limited') {
           if (shortcode) {
