@@ -948,10 +948,15 @@
       detail.className = 'wb-btn';
       detail.textContent = t('wbDetails');
       detail.addEventListener('click', () => {
+        const existing = row.querySelector('.wb-creator-detail');
+        if (existing) {
+          existing.remove();
+          return;
+        }
         const key = String(creator.username || '').toLowerCase();
         const rows = state.history.filter((item) => String(item.author || '').replace(/^@/, '').toLowerCase() === key).slice(0, 8);
         const box = document.createElement('div');
-        box.className = 'wb-meta';
+        box.className = 'wb-meta wb-creator-detail';
         box.textContent = rows.length
           ? rows.map((item) => [item.status, item.filename || item.shortcode].filter(Boolean).join(' ')).join(' · ')
           : t('historyEmpty');

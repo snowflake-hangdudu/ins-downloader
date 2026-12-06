@@ -639,10 +639,15 @@ function looksLikeHtmlDump(item) {
 }
 
 function invalidCompletedMedia(task, item) {
-  if (!item || looksLikeHtmlDump(item) || item.exists === false) return true;
-  if (task.type === 'meta') return false;
+  if (!item || item.exists === false) return true;
+  if (task?.type === 'meta') return false;
+  if (looksLikeHtmlDump(item)) return true;
   const minBytes = task.type === 'zip' || task.type === 'audio' ? 32 : (task.type === 'image' || task.type === 'cover' ? 256 : 1024);
   return Math.max(Number(item.bytesReceived) || 0, Number(item.totalBytes) || 0) < minBytes;
+}
+
+function isTrackedLocal(task) {
+  return task?.localFile === true || String(task?.url || '').includes('/tracked-file');
 }
 
 function probeResult(ok, kind, status) {
@@ -767,6 +772,7 @@ async function syncActiveDownloads(state) {
     if ((outcome === 'interrupted' || (outcome === 'complete' && invalidCompletedMedia(task, item))) && task.status !== 'paused') {
       const result = await recoverFromNativeFailure(task, item, { invalidMedia: outcome === 'complete' });
       if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+      if (task.type === 'meta' && (task.status === 'failed' || task.status === 'cancelled')) releaseMetadataWait(state, task);
       terminal = result.terminal || terminal;
       continue;
     }
@@ -1101,6 +1107,9 @@ async function applyDownloadFailure(task, extra = {}) {
   const kind = extra.kind || classifyFailure(extra.errorCode, extra.invalidMedia === true);
   task.failureKind = kind;
   task.failureCode = text(extra.errorCode || kind, 120);
+  if (isTrackedLocal(task) && kind !== 'cancel') {
+    return failTask(task, await t('failUnknown'));
+  }
   if (kind === 'cancel') {
     task.status = 'cancelled';
     task.error = '';
@@ -1135,6 +1144,7 @@ async function recoverFromNativeFailure(task, item, extra = {}) {
     errorCode: interruptCodeFrom(extra.error, item),
     invalidMedia: extra.invalidMedia === true
   });
+  if (isTrackedLocal(task) && Number.isInteger(failedId)) releaseLocalBlob(failedId);
   if ((result.alternate || result.failed) && Number.isInteger(failedId)) await discardFailedDownload(failedId);
   return result;
 }
@@ -1182,7 +1192,17 @@ async function schedule() {
         const waiting = state.tasks.filter((item) => item.status === 'waiting');
         const ready = waiting.filter((item) => !item.retryAfter || item.retryAfter <= nowMs)
           .sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0) || (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
-        const task = ready[0];
+        const stuckLocal = ready.filter((item) => isTrackedLocal(item));
+        for (const local of stuckLocal) {
+          await failTask(local, await t('failUnknown'));
+          if (local.type === 'meta') releaseMetadataWait(state, local);
+          state.history = appendHistory(state.history, local, 'failed', local.error);
+        }
+        if (stuckLocal.length) {
+          await save({ tasks: state.tasks, history: state.history });
+          notify('terminal');
+        }
+        const task = ready.find((item) => !isTrackedLocal(item));
         if (!task) {
           const nextAt = waiting.map((item) => Number(item.retryAfter) || 0).filter((at) => at > nowMs).sort((a, b) => a - b)[0];
           if (nextAt) armRetrySchedule(nextAt);
@@ -1293,6 +1313,7 @@ async function schedule() {
             invalidMedia: native.state === 'complete' && invalidCompletedMedia(task, native)
           });
           if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+          if (task.type === 'meta' && (task.status === 'failed' || task.status === 'cancelled')) releaseMetadataWait(state, task);
           await save({ tasks: state.tasks, history: state.history });
           notify(task.status === 'waiting' ? 'tasks' : 'terminal');
         }
@@ -1317,6 +1338,10 @@ async function reconcile() {
           task.downloadId = bound.id;
           task.updatedAt = now();
           changed = true;
+        } else if (isTrackedLocal(task)) {
+          await failTask(task, await t('failUnknown'));
+          if (task.type === 'meta') releaseMetadataWait(state, task);
+          changed = true;
         } else {
           const startedAt = Number(task.attemptStartedAt) || Number(task.updatedAt) || 0;
           if (startedAt && Date.now() - startedAt < 15000) continue;
@@ -1338,6 +1363,11 @@ async function reconcile() {
           item = bound;
           task.updatedAt = now();
           changed = true;
+        } else if (isTrackedLocal(task)) {
+          await failTask(task, await t('failUnknown'));
+          if (task.type === 'meta') releaseMetadataWait(state, task);
+          changed = true;
+          continue;
         } else {
           task.status = 'waiting';
           task.downloadId = null;
@@ -1362,6 +1392,7 @@ async function reconcile() {
       debugLog('下载到的是网页而不是视频', briefUrl(task.url));
       const result = await recoverFromNativeFailure(task, item, { invalidMedia: true });
       if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+      if (task.type === 'meta' && (task.status === 'failed' || task.status === 'cancelled')) releaseMetadataWait(state, task);
       changed = true;
     } else if (item.paused || task.status === 'paused') {
       task.status = 'paused';
@@ -1369,6 +1400,7 @@ async function reconcile() {
     } else if (item.state === 'interrupted') {
       const result = await recoverFromNativeFailure(task, item);
       if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+      if (task.type === 'meta' && (task.status === 'failed' || task.status === 'cancelled')) releaseMetadataWait(state, task);
       changed = true;
     } else if (task.status === 'downloading') changed = true;
   }
@@ -1469,6 +1501,8 @@ EXT.downloads.onChanged.addListener((delta) => {
     task.updatedAt = now();
     progressPersistQueued = false;
     progressPatches.delete(progressPatchKey(task));
+    if (terminal && isTrackedLocal(task)) releaseLocalBlob(delta.id);
+    if (task.type === 'meta' && (task.status === 'failed' || task.status === 'cancelled')) releaseMetadataWait(state, task);
     await save({ tasks: state.tasks, history: state.history });
     notify(terminal ? 'terminal' : alternate ? 'tasks' : 'progress');
     requestSchedule();
@@ -1540,6 +1574,26 @@ function sidecarBasePath(task) {
   return dir + postStem;
 }
 
+const localBlobUrls = new Map();
+
+function releaseLocalBlob(downloadId) {
+  const id = Number(downloadId);
+  const url = localBlobUrls.get(id);
+  if (!url) return;
+  localBlobUrls.delete(id);
+  try { URL.revokeObjectURL(url); } catch (_) {}
+}
+
+function releaseMetadataWait(state, task) {
+  if (task?.type !== 'meta' || !Number.isInteger(task.downloadId)) return;
+  state.tasks.forEach((parent) => {
+    const ids = parent.metadataDownloads;
+    if (!Array.isArray(ids) || !ids.includes(task.downloadId)) return;
+    parent.metadataPending = false;
+    parent.metadataDownloads = ids.filter((id) => id !== task.downloadId);
+  });
+}
+
 function linkMetadataParents(state, task) {
   if (task?.type !== 'meta' || task.status !== 'completed' || !Number.isInteger(task.downloadId)) return;
   state.tasks.forEach((parent) => {
@@ -1548,6 +1602,10 @@ function linkMetadataParents(state, task) {
     const metas = ids.map((id) => state.tasks.find((row) => row.type === 'meta' && row.downloadId === id)).filter(Boolean);
     if (metas.length === ids.length && metas.every((row) => row.status === 'completed')) parent.metadataAttached = true;
   });
+}
+
+function recordKey(item) {
+  return String(item?.attemptId || '') || (String(item?.id || '') + ':' + String(item?.downloadKey || item?.mediaId || ''));
 }
 
 function libraryStats(state) {
@@ -1560,7 +1618,7 @@ function libraryStats(state) {
       if (status && item.status !== status) return;
       const at = Number(item.downloadedAt || item.time || item.updatedAt) || 0;
       if (since && at < since) return;
-      const key = String(item.attemptId || '') || (String(item.id || '') + ':' + String(item.downloadKey || ''));
+      const key = recordKey(item);
       if (!key || seen.has(key)) return;
       seen.add(key);
       count += 1;
@@ -1569,8 +1627,9 @@ function libraryStats(state) {
   };
   const historyDone = countUnique(state.history || [], 'completed');
   const historyFail = countUnique(state.history || [], 'failed');
-  const taskDone = countUnique((state.tasks || []).filter((task) => !historyDone.seen.has(String(task.attemptId || task.id || ''))), 'completed');
-  const taskFail = countUnique((state.tasks || []).filter((task) => !historyFail.seen.has(String(task.attemptId || task.id || ''))), 'failed');
+  const recordKeyOf = recordKey;
+  const taskDone = countUnique((state.tasks || []).filter((task) => !historyDone.seen.has(recordKeyOf(task))), 'completed');
+  const taskFail = countUnique((state.tasks || []).filter((task) => !historyFail.seen.has(recordKeyOf(task))), 'failed');
   return {
     downloading: (state.tasks || []).filter((task) => task.status === 'downloading').length,
     resolving: (state.tasks || []).filter((task) => task.status === 'resolving').length,
@@ -1638,6 +1697,7 @@ async function maybeEnqueueMetadata(state, task) {
       sidecar.launchState = 'bound';
       sidecar.attemptId = 'meta-' + downloadId;
       sidecar.attemptStartedAt = now();
+      sidecar.localFile = true;
       if (!state.tasks.some((row) => row.id === sidecar.id)) state.tasks.push(sidecar);
       downloadIds.push(downloadId);
     } catch (error) {
@@ -1873,14 +1933,20 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       const extracted = DownloaderKit.mp4Audio.extractAudioM4a(buffer);
       if (!extracted?.ok) return { ok: false, errorCode: extracted?.errorCode || 'unsupported', error: extracted?.errorCode || 'unsupported' };
       const blobUrl = URL.createObjectURL(new Blob([extracted.bytes], { type: 'audio/mp4' }));
+      let downloadId = null;
       try {
         const filename = safeFilename(message.filename || 'audio.m4a', { type: 'audio', format: 'm4a', author: message.author || 'instagram', postId: message.postId || 'audio' });
-        const downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
+        downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
           url: blobUrl,
           filename,
           conflictAction: 'uniquify',
           saveAs: message.saveAs === true
         }]);
+        if (!Number.isInteger(downloadId)) {
+          URL.revokeObjectURL(blobUrl);
+          return { ok: false, errorCode: 'download_failed', error: await t('failUnknown') };
+        }
+        localBlobUrls.set(downloadId, blobUrl);
         const task = normalizeTask({
           id: text(message.taskId, 180) || ('audio-' + downloadId),
           postId: message.postId || message.shortcode || 'audio',
@@ -1905,12 +1971,16 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         task.launchState = 'bound';
         task.attemptId = 'audio-' + downloadId;
         task.attemptStartedAt = now();
+        task.localFile = true;
         if (!state.tasks.some((item) => item.id === task.id)) state.tasks.push(task);
         await save({ tasks: state.tasks });
         notify('tasks');
         return { ok: true, downloadId, filename, taskId: task.id };
-      } finally {
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+      } catch (error) {
+        if (!Number.isInteger(downloadId)) {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+        }
+        throw error;
       }
     }
     if (type === 'INSTAGRAM_DL_SAVE_FILE') {
@@ -1967,6 +2037,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         task.launchState = 'bound';
         task.attemptId = 'save-' + downloadId;
         task.attemptStartedAt = now();
+        task.localFile = true;
         task.progress = 0;
         if (!state.tasks.some((item) => item.id === task.id)) state.tasks.push(task);
         taskId = task.id;
@@ -2071,6 +2142,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         items = items.filter((task) => [task.title, task.author, task.filename, task.shortcode, task.id]
           .join(' ').toLowerCase().includes(query));
       }
+      items.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
       const total = items.length;
       items = items.slice(offset, offset + limit).map((task) => ({
         id: task.id,
