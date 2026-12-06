@@ -28,7 +28,7 @@
     const template = String(value || '').trim();
     if (!template) return '';
     if (template.length > 180) throw new Error(err('directoryTemplateLength', 'Directory template must be at most 180 characters'));
-    if (/^[\\/]/.test(template) || /^[a-zA-Z]:/.test(template) || template.includes('..')) {
+    if (/^[\\/]/.test(template) || /^[a-zA-Z]:/.test(template) || /(^|[\\/])\.\.([\\/]|$)/.test(template)) {
       throw new Error(err('directoryTemplateIllegal', 'Directory template must be a relative path without ..'));
     }
     const rest = template.replace(/\{([a-zA-Z]+)\}/g, (_, token) => {

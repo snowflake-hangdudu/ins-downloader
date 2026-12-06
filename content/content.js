@@ -41,7 +41,7 @@
   let creatorPrepareToken = 0;
   const creatorCategories = new Map();
   let creatorScan = { id: '', state: 'idle', stopRequested: false };
-  let creatorFilter = { type: 'all', download: 'all', resolve: 'all', query: '' };
+  let creatorFilter = { type: 'all', download: 'all', resolve: 'all', query: '', sort: 'time-desc', timeFrom: '', timeTo: '' };
   let creatorSearchTimer = 0;
   let creatorCompletedCache = { at: 0, keys: new Set() };
   let creatorEnqueueLock = false;
@@ -1161,6 +1161,7 @@
         width: resource.width || media.width || 0,
         height: resource.height || media.height || 0,
         caption: post.caption || post.title || '',
+        saveMetadata: opts.saveMetadata === true || (opts.saveMetadata !== false && prefs.saveMetadata === true),
         backupMeta: (resource.backupUrls || []).map((url, i) => ({
           url,
           width: resource.backupWidths?.[i] || 0,
@@ -1542,11 +1543,16 @@
     for (const post of categoryPosts()) {
       for (const media of post.media || []) mediaKeys.push(downloadKey(post, media));
     }
-    const indexed = await send('INSTAGRAM_DL_INDEX_HAS', {
-      scopeKey: creatorScopeKey(),
-      keys: mediaKeys
-    }).catch(() => ({ keys: [] }));
-    const keys = new Set([...(historyKeys || []), ...((indexed && indexed.keys) || [])]);
+    const found = [];
+    for (let offset = 0; offset < mediaKeys.length; offset += 500) {
+      const chunk = mediaKeys.slice(offset, offset + 500);
+      const indexed = await send('INSTAGRAM_DL_INDEX_HAS', {
+        scopeKey: creatorScopeKey(),
+        keys: chunk
+      }).catch(() => ({ keys: [] }));
+      found.push(...((indexed && indexed.keys) || []));
+    }
+    const keys = new Set([...(historyKeys || []), ...found]);
     creatorCompletedCache = { at: Date.now(), keys };
     return keys;
   }
@@ -1565,7 +1571,9 @@
 
   function filteredCreatorPosts(doneKeys) {
     const query = String(creatorFilter.query || '').trim().toLowerCase();
-    return categoryPosts().filter((post) => {
+    const from = creatorFilter.timeFrom ? Date.parse(creatorFilter.timeFrom) : 0;
+    const to = creatorFilter.timeTo ? Date.parse(creatorFilter.timeTo + 'T23:59:59') : 0;
+    const list = categoryPosts().filter((post) => {
       if (creatorFilter.type === 'image' && !(pageType(post) === 'image')) return false;
       if (creatorFilter.type === 'video' && !(pageType(post) === 'video')) return false;
       if (creatorFilter.type === 'carousel' && !(pageType(post) === 'carousel')) return false;
@@ -1580,12 +1588,25 @@
         if (creatorFilter.download === 'partial' && downloadState !== 'partial') return false;
         if (creatorFilter.download === 'done' && downloadState !== 'done') return false;
       }
+      const published = post.publishTime ? Date.parse(post.publishTime) : NaN;
+      if (from && (!Number.isFinite(published) || published < from)) return false;
+      if (to && (!Number.isFinite(published) || published > to)) return false;
       if (query) {
         const hay = [post.title, post.shortcode, post.author?.username, post.caption].join(' ').toLowerCase();
         if (!hay.includes(query)) return false;
       }
       return true;
     });
+    const sort = creatorFilter.sort || 'time-desc';
+    list.sort((a, b) => {
+      const at = Date.parse(a.publishTime || '') || 0;
+      const bt = Date.parse(b.publishTime || '') || 0;
+      if (!at && !bt) return 0;
+      if (!at) return 1;
+      if (!bt) return -1;
+      return sort === 'time-asc' ? at - bt : bt - at;
+    });
+    return list;
   }
 
   function visibleCreatorPosts(doneKeys) {
@@ -1597,6 +1618,8 @@
     if (!main) return;
     const deadline = Date.now() + 12000;
     let stable = 0;
+    const baseline = Number(beforeCount) || 0;
+    let lastCount = baseline;
     while (Date.now() < deadline && token === creatorPrepareToken && !creatorScan.stopRequested) {
       const top = main.scrollHeight;
       main.scrollTo?.(0, top);
@@ -1604,10 +1627,10 @@
       await new Promise((resolve) => setTimeout(resolve, 450));
       scanDomCreatorPosts();
       const nowCount = categoryPosts().length;
-      if (nowCount > beforeCount + 40) break;
-      if (nowCount <= beforeCount) stable += 1;
+      if (nowCount >= baseline + 40) break;
+      if (nowCount <= lastCount) stable += 1;
       else {
-        beforeCount = nowCount;
+        lastCount = nowCount;
         stable = 0;
       }
       if (stable >= 4) break;
@@ -1801,7 +1824,17 @@
     const profile = snapshot.creator || {};
     const headerDetails = profileHeaderDetails();
     const route = Model.routeFromUrl(location.href);
-    const category = route.category === 'reels' ? 'reels' : 'posts';
+    const category = route.category === 'reels' ? 'reels'
+      : route.category === 'saved' ? 'saved'
+        : route.category === 'tagged' ? 'tagged'
+          : (route.kind === 'highlight' ? 'highlights' : 'posts');
+    const categoryLabel = ({
+      reels: 'Reels',
+      saved: t('pageTypeSaved') || 'Saved',
+      tagged: t('pageTypeTagged') || 'Tagged',
+      highlights: t('pageTypeHighlight') || 'Highlights',
+      posts: 'Posts'
+    })[category] || 'Posts';
     const discovered = categoryPosts().length;
     const resolved = categoryPosts().filter(creatorReady).length;
     const summary = node(creatorBody, 'section', 'ig-creator-summary is-primary');
@@ -1818,7 +1851,7 @@
     const username = String(profile.username || '').trim();
     const displayName = String(profile.displayName || '').trim();
     node(identity, 'strong', '', username ? '@' + username : (displayName || t('creator')));
-    node(identity, 'span', 'ig-creator-handle', category === 'reels' ? 'Reels' : 'Posts');
+    node(identity, 'span', 'ig-creator-handle', categoryLabel);
     node(identity, 'span', 'ig-count', discovered
       ? t('discoveredResolved', { discovered, resolved })
       : t('scanReady'));
@@ -1866,6 +1899,23 @@
     });
     resolveSelect.value = creatorFilter.resolve;
     resolveSelect.addEventListener('change', () => { creatorFilter.resolve = resolveSelect.value; renderCreator(); });
+    const sortSelect = node(filters, 'select', 'ig-filter-select');
+    [['time-desc', 'sortNewest'], ['time-asc', 'sortOldest']].forEach(([value, key]) => {
+      const option = node(sortSelect, 'option', '', t(key) || (value === 'time-asc' ? 'Oldest' : 'Newest'));
+      option.value = value;
+    });
+    sortSelect.value = creatorFilter.sort || 'time-desc';
+    sortSelect.addEventListener('change', () => { creatorFilter.sort = sortSelect.value; renderCreator(); });
+    const timeFrom = node(filters, 'input', 'ig-filter-search');
+    timeFrom.type = 'date';
+    timeFrom.title = t('filterTimeFrom') || 'From';
+    timeFrom.value = creatorFilter.timeFrom || '';
+    timeFrom.addEventListener('change', () => { creatorFilter.timeFrom = timeFrom.value || ''; renderCreator(); });
+    const timeTo = node(filters, 'input', 'ig-filter-search');
+    timeTo.type = 'date';
+    timeTo.title = t('filterTimeTo') || 'To';
+    timeTo.value = creatorFilter.timeTo || '';
+    timeTo.addEventListener('change', () => { creatorFilter.timeTo = timeTo.value || ''; renderCreator(); });
     const search = node(filters, 'input', 'ig-filter-search');
     search.type = 'search';
     search.placeholder = t('searchPosts');
@@ -2037,7 +2087,18 @@
       setStatus(t('noSelectedVideos'), 'warn');
       return;
     }
+    const doneKeys = await creatorCompletedKeySet().catch(() => new Set());
+    const visibleIds = new Set(filteredCreatorPosts(doneKeys).map((post) => post.shortcode || post.id));
+    const hiddenSelected = selectedSnapshot.filter((id) => !visibleIds.has(id)).length;
+    const submitCount = selected.length;
+    if (hiddenSelected > 0) {
+      const ok = confirm((t('submitHiddenConfirm') || 'Selected {selected}, hidden by filters {hidden}. Submit all selected?')
+        .replace('{selected}', String(submitCount))
+        .replace('{hidden}', String(hiddenSelected)));
+      if (!ok) return;
+    }
     creatorEnqueueLock = true;
+    creatorScan.stopRequested = false;
     renderCreator();
     const batchId = 'batch-' + Date.now().toString(36);
     const clientRequestId = batchId + '-' + Math.random().toString(36).slice(2, 6);
@@ -2048,14 +2109,14 @@
     let cancelled = 0;
     try {
       for (const chosen of selected) {
-        if (creatorPosts !== source || snapshot.kind !== 'profile') {
-          cancelled += 1;
+        if (creatorScan.stopRequested || creatorPosts !== source || snapshot.kind !== 'profile') {
+          cancelled += selected.length - (added + duplicate + invalid + skipped + cancelled);
           break;
         }
         let post = source.get(chosen.shortcode || chosen.id) || chosen;
         if (!creatorReady(post) && post.shortcode) {
           const result = await resolveCreatorDetail(post).catch(() => null);
-          if (creatorPosts !== source || snapshot.kind !== 'profile') {
+          if (creatorScan.stopRequested || creatorPosts !== source || snapshot.kind !== 'profile') {
             cancelled += 1;
             break;
           }
@@ -2077,13 +2138,14 @@
           queue: 'creator',
           batchId,
           clientRequestId,
-          scopeKey: creatorScopeKey()
+          scopeKey: creatorScopeKey(),
+          saveMetadata: prefs.saveMetadata === true
         });
         added += Number(result?.added) || 0;
         duplicate += Number(result?.duplicateCount) || 0;
         invalid += Number(result?.invalidCount) || 0;
       }
-      setStatus(t('batchResultSummary', { added, duplicate, invalid, skipped: skipped + cancelled }), added ? 'info' : 'warn');
+      setStatus(t('batchResultSummary', { added, duplicate, invalid, skipped: skipped + Math.max(0, cancelled) }), added ? 'info' : 'warn');
       creatorCompletedCache.at = 0;
     } finally {
       creatorEnqueueLock = false;
@@ -2465,6 +2527,44 @@
       } catch (err) {
         folderSelect.value = prefs.folderLayout || 'flat';
         status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
+    const dirRow = node(root, 'label', 'ig-dl-settings-row');
+    node(dirRow, 'span', '', t('directoryTemplate') || 'Custom directory');
+    const dirControl = node(dirRow, 'span', 'ig-dl-settings-control');
+    const dirInput = node(dirControl, 'input', 'ig-dl-settings-input');
+    dirInput.type = 'text';
+    dirInput.placeholder = '{author}/{year}/{month}';
+    dirInput.value = prefs.directoryTemplate || '';
+    const dirPreview = node(root, 'p', 'ig-dl-settings-hint', '');
+    const updateDirPreview = () => {
+      const sample = {
+        author: { username: t('sampleAuthor') || 'alice' },
+        shortcode: 'ABCDEF',
+        title: t('sampleTitle') || 'Sample',
+        publishTime: '2026-12-01',
+        media: [{}, {}]
+      };
+      const nextPrefs = { ...prefs, directoryTemplate: dirInput.value.trim() };
+      const prefix = Model.folderPrefix(nextPrefs, sample);
+      dirPreview.textContent = (t('directoryPreview') || 'Preview') + ': ' + (prefix || '(flat)');
+    };
+    updateDirPreview();
+    dirInput.addEventListener('input', updateDirPreview);
+    dirInput.addEventListener('change', async () => {
+      try {
+        const value = dirInput.value.trim();
+        if (value && DownloaderKit.settings?.validateDirectoryTemplate) {
+          DownloaderKit.settings.validateDirectoryTemplate(value);
+        }
+        await savePrefs({ directoryTemplate: value });
+        status.textContent = t('saved');
+        updateDirPreview();
+      } catch (err) {
+        dirInput.value = prefs.directoryTemplate || '';
+        status.textContent = err?.message || t('themeSaveFailed');
+        updateDirPreview();
       }
     });
 

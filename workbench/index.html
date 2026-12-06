@@ -50,7 +50,7 @@
         <div class="wb-split">
           <section class="wb-panel">
             <div class="wb-panel-head">
-              <h2 data-i18n="downloadTask">下载任务</h2>
+              <h2 id="overview-tasks-title">下载任务</h2>
               <a class="wb-text-link" href="#/tasks" data-i18n="tasksCenter">任务中心</a>
             </div>
             <div class="wb-list" id="overview-tasks"></div>
@@ -79,8 +79,16 @@
             <button type="button" class="wb-btn wb-btn-danger" data-bulk="cancel-all" data-i18n="cancelAll">全部取消</button>
             <button type="button" class="wb-btn" data-bulk="clear-completed" data-i18n="clearCompleted">清除已完成</button>
           </div>
+          <div class="wb-bulk" id="task-selected-bulk" hidden>
+            <button type="button" class="wb-btn" data-selected-bulk="pause" data-i18n="pause">暂停</button>
+            <button type="button" class="wb-btn" data-selected-bulk="resume" data-i18n="resume">继续</button>
+            <button type="button" class="wb-btn wb-btn-danger" data-selected-bulk="cancel" data-i18n="cancel">取消</button>
+            <button type="button" class="wb-btn" data-selected-bulk="retry" data-i18n="retryTask">重试</button>
+            <span class="wb-meta" id="task-selected-count"></span>
+          </div>
         </header>
         <div class="wb-list" id="tasks-list"></div>
+        <div class="wb-pager" id="tasks-pager"></div>
       </section>
 
       <section class="wb-page" id="page-history" hidden>
@@ -88,6 +96,10 @@
           <h1 data-i18n="history">下载历史</h1>
           <div class="wb-toolbar">
             <input class="wb-search" id="history-search" type="search" data-i18n-placeholder="searchHistoryPlaceholder" placeholder="Search history">
+            <label class="wb-inline-check">
+              <input type="checkbox" id="history-group-toggle">
+              <span data-i18n="wbHistoryGroup">按 shortcode / postId 分组</span>
+            </label>
             <div class="wb-actions">
               <button type="button" class="wb-btn" id="btn-export-csv" data-i18n="wbExportCsv">导出 CSV</button>
               <button type="button" class="wb-btn" id="btn-export-json" data-i18n="wbExportJson">导出 JSON</button>
@@ -95,8 +107,10 @@
             </div>
           </div>
           <p class="wb-meta" id="history-summary"></p>
+          <p class="wb-meta" id="history-delete-note" data-i18n="wbHistoryDeleteSkip">单条删除跳过：后台无 HISTORY_DELETE API（DATA_CLEAR 过宽）。</p>
         </header>
         <div class="wb-list" id="history-list"></div>
+        <div class="wb-pager" id="history-pager"></div>
       </section>
 
       <section class="wb-page" id="page-creators" hidden>
@@ -121,8 +135,12 @@
           <textarea id="batch-input" class="wb-textarea" rows="8" placeholder="https://www.instagram.com/p/&#10;https://www.instagram.com/reel/"></textarea>
         </label>
         <div class="wb-actions">
+          <input type="file" id="batch-file" accept=".txt,text/plain" hidden>
+          <button type="button" class="wb-btn" id="btn-batch-file" data-i18n="wbBatchImportTxt">导入 TXT</button>
           <button type="button" class="wb-btn wb-btn-primary" id="btn-batch-parse" data-i18n="wbParse">解析 / Parse</button>
           <button type="button" class="wb-btn" id="btn-batch-submit" data-i18n="addToQueue" disabled>加入下载队列</button>
+          <button type="button" class="wb-btn wb-btn-danger" id="btn-batch-stop" data-i18n="wbBatchStop" hidden>停止</button>
+          <button type="button" class="wb-btn" id="btn-batch-export-failed" data-i18n="wbBatchExportFailed" disabled>导出失败 URL</button>
         </div>
         <p class="wb-meta" id="batch-status" role="status"></p>
         <div class="wb-list" id="batch-list"></div>

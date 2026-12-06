@@ -52,9 +52,15 @@ function clearSpeed(taskId) {
   if (taskId) speedSamples.delete(taskId);
 }
 
+function progressPatchKey(task) {
+  return String(task?.id || '') + '\0' + String(task?.attemptId || '');
+}
+
 function rememberProgressPatch(task) {
   if (!task?.id) return;
-  progressPatches.set(task.id, {
+  progressPatches.set(progressPatchKey(task), {
+    id: task.id,
+    attemptId: task.attemptId || '',
     bytesReceived: Number(task.bytesReceived) || 0,
     totalBytes: Number(task.totalBytes) || 0,
     progress: Number(task.progress) || 0,
@@ -65,13 +71,20 @@ function rememberProgressPatch(task) {
 
 function applyProgressPatches(tasks) {
   if (!Array.isArray(tasks) || !progressPatches.size) return tasks;
-  for (const [id, patch] of progressPatches) {
-    const task = tasks.find((item) => item.id === id);
+  for (const [key, patch] of progressPatches) {
+    const task = tasks.find((item) => item.id === patch.id
+      && (!patch.attemptId || item.attemptId === patch.attemptId));
     if (!task || FINISHED.has(task.status)) {
-      progressPatches.delete(id);
+      progressPatches.delete(key);
       continue;
     }
-    Object.assign(task, patch);
+    Object.assign(task, {
+      bytesReceived: patch.bytesReceived,
+      totalBytes: patch.totalBytes,
+      progress: patch.progress,
+      speedBps: patch.speedBps,
+      updatedAt: patch.updatedAt
+    });
   }
   return tasks;
 }
@@ -204,21 +217,28 @@ async function downloadIndexPut(entry) {
 
 async function downloadIndexHas(keys, scopeKey) {
   const scope = text(scopeKey, 80);
-  if (!scope) return { ok: true, keys: [] };
-  const wanted = [...new Set((Array.isArray(keys) ? keys : []).map((key) => text(key, 220)).filter(Boolean))].slice(0, 500);
-  if (!wanted.length) return { ok: true, keys: [] };
+  if (!scope) return { ok: true, keys: [], total: 0, checked: 0 };
+  const wanted = [...new Set((Array.isArray(keys) ? keys : []).map((key) => text(key, 220)).filter(Boolean))];
+  if (!wanted.length) return { ok: true, keys: [], total: 0, checked: 0 };
   const db = await downloadIndexDb();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('entries', 'readonly');
-    const store = tx.objectStore('entries');
-    const found = [];
-    wanted.forEach((mediaKey) => {
-      const request = store.get(indexEntryId(scope, mediaKey));
-      request.onsuccess = () => { if (request.result) found.push(mediaKey); };
+  const found = [];
+  const chunkSize = 500;
+  for (let offset = 0; offset < wanted.length; offset += chunkSize) {
+    const chunk = wanted.slice(offset, offset + chunkSize);
+    const part = await new Promise((resolve, reject) => {
+      const tx = db.transaction('entries', 'readonly');
+      const store = tx.objectStore('entries');
+      const hit = [];
+      chunk.forEach((mediaKey) => {
+        const request = store.get(indexEntryId(scope, mediaKey));
+        request.onsuccess = () => { if (request.result) hit.push(mediaKey); };
+      });
+      tx.oncomplete = () => resolve(hit);
+      tx.onerror = () => reject(tx.error);
     });
-    tx.oncomplete = () => resolve({ ok: true, keys: found });
-    tx.onerror = () => reject(tx.error);
-  });
+    found.push(...part);
+  }
+  return { ok: true, keys: found, total: wanted.length, checked: wanted.length };
 }
 
 async function downloadIndexReset(scopeKey) {
@@ -381,6 +401,14 @@ function rememberPageInfo(tabId, url, info) {
 }
 
 EXT.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type === 'INSTAGRAM_DL_CACHE_READ' || message?.type === 'INSTAGRAM_DL_CACHE_WRITE' || message?.type === 'INSTAGRAM_DL_CACHE_CLEAR_SCOPE'
+    || message?.type === 'INSTAGRAM_DL_PAGE_INFO' || message?.type === 'INSTAGRAM_DL_READ_PAGE_INFO'
+    || message?.type === 'INSTAGRAM_DL_RESOLVE_POST_TAB') {
+    if (!isTrustedSender(sender)) {
+      respond({ ok: false, errorCode: 'untrusted_sender' });
+      return false;
+    }
+  }
   if (message?.type === 'INSTAGRAM_DL_CACHE_READ' || message?.type === 'INSTAGRAM_DL_CACHE_WRITE' || message?.type === 'INSTAGRAM_DL_CACHE_CLEAR_SCOPE') {
     const operation = message.type === 'INSTAGRAM_DL_CACHE_READ'
       ? resourceCacheRead(Array.isArray(message.codes) ? message.codes : [], message.scopeKey)
@@ -668,6 +696,26 @@ async function syncActiveDownloads(state) {
     const item = (await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id: task.downloadId }]).catch(() => []))[0];
     if (!ownedDownload(item)) continue;
     const outcome = nativeOutcome(item, null);
+    // Terminal native state wins over a stale paused flag (FIX-013).
+    if (outcome === 'complete' && !invalidCompletedMedia(task, item)) {
+      task.status = 'completed';
+      task.progress = 100;
+      task.bytesReceived = item.bytesReceived || task.bytesReceived || 0;
+      task.totalBytes = item.totalBytes || task.totalBytes || 0;
+      task.actualFilename = item.filename || task.actualFilename || task.filename || '';
+      task.updatedAt = now();
+      state.history = appendHistory(state.history, task, 'completed');
+      await rememberCompletedIndex(task);
+      await maybeEnqueueMetadata(state, task);
+      terminal = true;
+      continue;
+    }
+    if ((outcome === 'interrupted' || (outcome === 'complete' && invalidCompletedMedia(task, item))) && task.status !== 'paused') {
+      const result = await recoverFromNativeFailure(task, item, { invalidMedia: outcome === 'complete' });
+      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+      terminal = result.terminal || terminal;
+      continue;
+    }
     if (item.paused || task.status === 'paused') {
       task.status = 'paused';
       continue;
@@ -676,20 +724,6 @@ async function syncActiveDownloads(state) {
     task.bytesReceived = item.bytesReceived || 0;
     task.totalBytes = item.totalBytes || 0;
     task.progress = task.totalBytes > 0 ? Math.min(100, Math.round(task.bytesReceived * 100 / task.totalBytes)) : (task.progress || 0);
-    if (outcome === 'complete' && !invalidCompletedMedia(task, item)) {
-      task.status = 'completed';
-      task.progress = 100;
-      task.actualFilename = item.filename || task.actualFilename || task.filename || '';
-      task.updatedAt = now();
-      state.history = appendHistory(state.history, task, 'completed');
-      await rememberCompletedIndex(task);
-      await maybeEnqueueMetadata(state, task);
-      terminal = true;
-    } else if ((outcome === 'interrupted' || outcome === 'complete') && task.status === 'downloading') {
-      const result = await recoverFromNativeFailure(task, item, { invalidMedia: outcome === 'complete' });
-      if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
-      terminal = result.terminal || terminal;
-    }
   }
   return terminal;
 }
@@ -718,7 +752,12 @@ function historyEntry(task, status, error) {
     width: Number(task.width) || 0,
     height: Number(task.height) || 0,
     filename: task.actualFilename || task.filename || '',
+    actualFilename: task.actualFilename || '',
     downloadKey: task.downloadKey || '',
+    scopeKey: task.scopeKey || '',
+    batchId: task.batchId || '',
+    clientRequestId: task.clientRequestId || '',
+    bytesReceived: Number(task.bytesReceived) || 0,
     failureKind: task.failureKind || '',
     failureCode: task.failureCode || '',
     status,
@@ -776,16 +815,20 @@ function sameMediaItem(left, right) {
 function isTrustedSender(sender) {
   if (!sender) return false;
   if (sender.id && sender.id !== EXT.runtime.id) return false;
-  // Same-extension pages (popup/workbench/options) are trusted even when origin omits a trailing slash.
-  if (sender.id === EXT.runtime.id) return true;
   const url = String(sender.url || sender.origin || '');
-  if (!url) return true;
   try {
-    const extensionRoot = String(EXT.runtime.getURL('') || '').replace(/\/+$/, '');
-    const normalized = url.replace(/\/+$/, '');
-    if (extensionRoot && (normalized === extensionRoot || normalized.startsWith(extensionRoot + '/'))) return true;
-    const host = new URL(url).hostname.toLowerCase();
-    return host === 'instagram.com' || host.endsWith('.instagram.com');
+    let extensionRoot = '';
+    try { extensionRoot = String(EXT.runtime.getURL?.('') || '').replace(/\/+$/, ''); } catch (_) { extensionRoot = ''; }
+    if (url) {
+      const normalized = url.replace(/\/+$/, '');
+      if (extensionRoot && (normalized === extensionRoot || normalized.startsWith(extensionRoot + '/'))) return true;
+      if (/^chrome-extension:|^moz-extension:/i.test(url) && sender.id === EXT.runtime.id) return true;
+      const host = new URL(url).hostname.toLowerCase();
+      if (host === 'instagram.com' || host.endsWith('.instagram.com')) return true;
+    }
+    // Extension pages may omit url in some browsers; require matching extension id then.
+    if (sender.id === EXT.runtime.id && (!url || /^chrome-extension:|^moz-extension:/i.test(url))) return true;
+    return false;
   } catch (_) {
     return false;
   }
@@ -837,7 +880,9 @@ function normalizeTask(input) {
     clientRequestId: text(input?.clientRequestId, 120),
     queue: input?.queue === 'creator' ? 'creator' : 'current',
     validateMedia: input?.validateMedia === true,
+    saveMetadata: input?.saveMetadata === true,
     recordHistory: input?.recordHistory !== false,
+    metadataAttached: false,
     status: allowedMediaUrl(primaryUrl) ? 'waiting' : 'resolving',
     progress: 0,
     bytesReceived: 0,
@@ -884,15 +929,17 @@ async function discardFailedDownload(downloadId, options = {}) {
   }
   try { await DownloaderKit.runtime.invoke(EXT.downloads.cancel, EXT.downloads, [downloadId]); notes.push('已取消'); }
   catch (error) { notes.push('取消失败:' + (error?.message || error)); }
-  const allowDelete = options.removeFile === true
+  // Only delete when ownership is explicit (FIX-013); never remove another extension's files.
+  const ownershipCertain = item.byExtensionId === EXT.runtime.id;
+  const allowDelete = ownershipCertain && (options.removeFile === true
     || item.state === 'interrupted'
     || looksLikeHtmlDump(item)
-    || (item.state === 'complete' && (Number(item.bytesReceived) || 0) < 1024);
+    || (item.state === 'complete' && (Number(item.bytesReceived) || 0) < 1024));
   if (allowDelete) {
     try { await DownloaderKit.runtime.invoke(EXT.downloads.removeFile, EXT.downloads, [downloadId]); notes.push('已删文件'); }
     catch (error) { notes.push('删文件失败:' + (error?.message || error)); }
   } else {
-    notes.push('保留本地文件');
+    notes.push(ownershipCertain ? '保留本地文件' : '归属不明，仅清记录');
   }
   try { await DownloaderKit.runtime.invoke(EXT.downloads.erase, EXT.downloads, [{ id: downloadId }]); notes.push('已清除记录'); }
   catch (error) { notes.push('清除失败:' + (error?.message || error)); }
@@ -1217,9 +1264,13 @@ async function reconcile() {
     task.bytesReceived = item.bytesReceived || 0;
     task.totalBytes = item.totalBytes || 0;
     if (item.state === 'complete' && !invalidCompletedMedia(task, item)) {
-      task.status = 'completed'; task.updatedAt = now();
+      task.status = 'completed';
+      task.progress = 100;
+      task.actualFilename = item.filename || task.actualFilename || task.filename || '';
+      task.updatedAt = now();
       state.history = appendHistory(state.history, task, 'completed');
       await rememberCompletedIndex(task);
+      await maybeEnqueueMetadata(state, task);
       changed = true;
     } else if (item.state === 'complete' && invalidCompletedMedia(task, item)) {
       debugLog('下载到的是网页而不是视频', briefUrl(task.url));
@@ -1331,33 +1382,62 @@ EXT.downloads.onChanged.addListener((delta) => {
     }
     task.updatedAt = now();
     progressPersistQueued = false;
-    progressPatches.delete(task.id);
+    progressPatches.delete(progressPatchKey(task));
     await save({ tasks: state.tasks, history: state.history });
     notify(terminal ? 'terminal' : alternate ? 'tasks' : 'progress');
     requestSchedule();
   });
 });
 
-function metadataPayload(task) {
+function postGroupKey(task) {
+  return [text(task?.scopeKey, 80) || 'legacy', text(task?.shortcode || task?.postId, 160), text(task?.batchId, 80)].join('\0');
+}
+
+function collectPostGroup(state, task) {
+  const key = postGroupKey(task);
+  const related = [...state.tasks, ...state.history].filter((item) => postGroupKey(item) === key && item.type !== 'meta');
+  const byMedia = new Map();
+  related.forEach((item) => {
+    const mediaKey = item.downloadKey || downloadKeyOf(item);
+    const prev = byMedia.get(mediaKey);
+    if (!prev || (Number(item.updatedAt || item.time) || 0) >= (Number(prev.updatedAt || prev.time) || 0)) {
+      byMedia.set(mediaKey, item);
+    }
+  });
+  return [...byMedia.values()].sort((a, b) => (Number(a.index) || 0) - (Number(b.index) || 0));
+}
+
+function metadataPayload(task, group = [task]) {
+  const media = group.map((item) => ({
+    mediaId: item.mediaId || '',
+    index: Number(item.index) || 1,
+    type: item.mediaType || item.type || '',
+    width: Number(item.width) || 0,
+    height: Number(item.height) || 0,
+    filename: item.actualFilename || item.filename || '',
+    status: item.status || 'unknown',
+    error: item.error || '',
+    bytesReceived: Number(item.bytesReceived) || 0
+  }));
+  const expected = Math.max(Number(task.totalCount) || 0, media.length);
+  const missing = Math.max(0, expected - media.length);
+  const allDone = media.every((item) => FINISHED.has(item.status)) && missing === 0;
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     shortcode: task.shortcode || '',
     postId: task.postId || '',
     author: task.author || '',
     caption: task.caption || task.title || '',
+    captionTruncated: String(task.caption || '').length >= 2000,
     pageUrl: String(task.pageUrl || '').replace(/[?#].*$/, ''),
     publishTime: task.publishTime || null,
-    media: [{
-      mediaId: task.mediaId || '',
-      index: Number(task.index) || 1,
-      type: task.mediaType || task.type || '',
-      width: Number(task.width) || 0,
-      height: Number(task.height) || 0,
-      filename: task.actualFilename || task.filename || '',
-      status: 'completed'
-    }],
+    media,
+    expectedMediaCount: expected || null,
+    missingCount: missing || 0,
     downloadedAt: now(),
-    status: 'completed'
+    status: allDone
+      ? (media.every((item) => item.status === 'completed') ? 'completed' : 'partial')
+      : 'in_progress'
   };
 }
 
@@ -1366,19 +1446,27 @@ function sidecarBasePath(task) {
   const slash = name.lastIndexOf('/');
   const dir = slash >= 0 ? name.slice(0, slash + 1) : '';
   const stem = (slash >= 0 ? name.slice(slash + 1) : name).replace(/\.[a-z0-9]{1,8}$/i, '');
-  return dir + (stem || 'instagram');
+  // Post-level sidecars: strip trailing media index when present.
+  const postStem = stem.replace(/[-_ ]0*\d+$/, '') || stem || 'instagram';
+  return dir + postStem;
 }
 
 async function maybeEnqueueMetadata(state, task) {
-  if (!state.settings?.saveMetadata || task.metadataAttached || task.type === 'meta') return;
-  task.metadataAttached = true;
+  const wantMetadata = task.saveMetadata === true || (task.saveMetadata !== false && state.settings?.saveMetadata);
+  if (!wantMetadata || task.type === 'meta') return;
+  const group = collectPostGroup(state, task);
+  const unfinished = group.some((item) => ACTIVE.has(item.status));
+  if (unfinished) return;
+  if (group.some((item) => item.metadataAttached)) return;
+  const payload = metadataPayload(task, group);
   const base = sidecarBasePath(task);
-  const json = JSON.stringify(metadataPayload(task), null, 2);
+  const json = JSON.stringify(payload, null, 2);
   const caption = String(task.caption || task.title || '');
   const sidecars = [
     { suffix: '.metadata.json', body: json, mime: 'application/json' },
     { suffix: '.caption.txt', body: caption, mime: 'text/plain' }
   ];
+  let attached = true;
   for (const item of sidecars) {
     const dataUrl = 'data:' + item.mime + ';charset=utf-8,' + encodeURIComponent(item.body);
     const filename = safeFilename(base + item.suffix, { ...task, format: item.suffix.endsWith('json') ? 'json' : 'txt', type: 'image' });
@@ -1390,8 +1478,16 @@ async function maybeEnqueueMetadata(state, task) {
         saveAs: false
       }]);
     } catch (error) {
+      attached = false;
       debugLog('元数据旁路文件失败', String(error?.message || error));
     }
+  }
+  if (attached) {
+    group.forEach((item) => {
+      const live = state.tasks.find((row) => row.id === item.id);
+      if (live) live.metadataAttached = true;
+      item.metadataAttached = true;
+    });
   }
 }
 
@@ -1618,16 +1714,16 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_HISTORY_EXPORT') {
       const format = message.format === 'csv' ? 'csv' : 'json';
-      const items = Array.isArray(state.history) ? state.history : [];
-      return { ok: true, format, count: items.length, items: items.map((item) => ({
+      const items = (Array.isArray(state.history) ? state.history : []).map((item) => ({
         id: item.id,
         attemptId: item.attemptId || '',
+        scopeKey: item.scopeKey || '',
         author: item.author || '',
         postId: item.postId || item.shortcode || '',
         shortcode: item.shortcode || '',
         index: item.index || 1,
         mediaType: item.mediaType || item.type || '',
-        filename: item.filename || '',
+        filename: item.actualFilename || item.filename || '',
         status: item.status || '',
         error: item.error || '',
         failureCode: item.failureCode || '',
@@ -1636,7 +1732,19 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         width: item.width || 0,
         height: item.height || 0,
         bytesReceived: item.bytesReceived || 0
-      })) };
+      }));
+      if (format === 'csv') {
+        const headers = ['id', 'attemptId', 'scopeKey', 'author', 'postId', 'shortcode', 'index', 'mediaType', 'filename', 'status', 'error', 'failureCode', 'time', 'pageUrl', 'width', 'height', 'bytesReceived'];
+        const escape = (value) => {
+          let textValue = String(value ?? '');
+          if (/^[=+\-@]/.test(textValue)) textValue = "'" + textValue;
+          if (/[",\n\r]/.test(textValue)) return '"' + textValue.replace(/"/g, '""') + '"';
+          return textValue;
+        };
+        const lines = [headers.join(',')].concat(items.map((row) => headers.map((key) => escape(row[key])).join(',')));
+        return { ok: true, format, count: items.length, csv: '\uFEFF' + lines.join('\r\n'), items };
+      }
+      return { ok: true, format, count: items.length, items };
     }
     if (type === 'INSTAGRAM_DL_INDEX_HAS') {
       return downloadIndexHas(message.keys, message.scopeKey);
@@ -1701,6 +1809,16 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_HISTORY_LIST') return { ok: true, history: state.history };
     if (type === 'INSTAGRAM_DL_HISTORY_CLEAR') { state.history = []; await save({ history: state.history }); notify('history'); return { ok: true }; }
+    if (type === 'INSTAGRAM_DL_HISTORY_DELETE') {
+      const id = text(message.id, 180);
+      if (!id) throw new Error(await t('invalidAction'));
+      const before = state.history.length;
+      state.history = state.history.filter((item) => item.id !== id);
+      if (state.history.length === before) return { ok: false, errorCode: 'not_found' };
+      await save({ history: state.history });
+      notify('history');
+      return { ok: true, removed: id };
+    }
     if (type === 'INSTAGRAM_DL_OPEN_DOWNLOAD_SETTINGS') {
       const store = DownloaderKit.runtime.detectStore();
       const url = store === 'firefox' ? 'about:preferences#general' : store === 'edge' ? 'edge://settings/downloads' : 'chrome://settings/downloads';
@@ -1738,18 +1856,49 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       const batchId = text(message.batchId, 80) || ('batch-' + Date.now().toString(36));
       const clientRequestId = text(message.clientRequestId, 120);
       const perItem = [];
-      const inputs = Array.isArray(message.tasks) ? message.tasks.slice(0, 200) : [];
+      const rawInputs = Array.isArray(message.tasks) ? message.tasks : [];
+      if (rawInputs.length > 200) {
+        return { ok: false, errorCode: 'batch_too_large', error: await t('batchTooLarge') || 'At most 200 tasks per request', limit: 200, received: rawInputs.length };
+      }
+      const inputs = rawInputs;
+      if (clientRequestId) {
+        const prior = [...state.tasks, ...state.history].filter((item) => item.clientRequestId === clientRequestId);
+        if (prior.length) {
+          return {
+            ok: true,
+            batchId: prior[0].batchId || batchId,
+            clientRequestId,
+            added: 0,
+            skipped: prior.length,
+            duplicateCount: prior.length,
+            invalidCount: 0,
+            failed: 0,
+            replayed: true,
+            perItem: prior.map((item) => ({ id: item.id, mediaKey: item.downloadKey || downloadKeyOf(item), status: 'duplicate' })),
+            tasks: state.tasks
+          };
+        }
+      }
+      const scopes = [...new Set(inputs.map((input) => text(input?.scopeKey, 80) || 'legacy'))];
+      if (scopes.length > 1) {
+        return { ok: false, errorCode: 'mixed_scope', error: await t('mixedScope') || 'Mixed account scopes in one batch are not allowed' };
+      }
+      const scopeForIndex = scopes[0] || 'legacy';
       const indexKeys = inputs
         .filter((input) => input?.forceDuplicate !== true)
         .map((input) => text(input?.downloadKey, 220) || downloadKeyOf(input))
         .filter(Boolean);
-      const scopeForIndex = text(inputs[0]?.scopeKey, 80) || 'legacy';
       const indexed = indexKeys.length
         ? await downloadIndexHas(indexKeys, scopeForIndex).catch(() => ({ keys: [] }))
         : { keys: [] };
       const indexedSet = new Set(indexed.keys || []);
       for (const input of inputs) {
-        const task = normalizeTask({ ...input, batchId: input?.batchId || batchId, clientRequestId: input?.clientRequestId || clientRequestId });
+        const task = normalizeTask({
+          ...input,
+          batchId: input?.batchId || batchId,
+          clientRequestId: input?.clientRequestId || clientRequestId,
+          saveMetadata: input?.saveMetadata === true || (input?.saveMetadata !== false && state.settings?.saveMetadata === true)
+        });
         const mediaKey = task.downloadKey || downloadKeyOf(task);
         const duplicate = state.tasks.some((item) => item.id === task.id)
           || state.tasks.some((item) => !FINISHED.has(item.status) && sameMediaItem(item, task))

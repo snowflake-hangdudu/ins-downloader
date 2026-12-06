@@ -56,7 +56,29 @@
       wbStatDownloading: '下载中',
       wbStatWaiting: '等待中',
       wbStatCompleted: '已完成',
-      wbStatFailed: '失败'
+      wbStatFailed: '失败',
+      wbStatToday: '今日完成',
+      wbStatSpeed: '总速度',
+      wbActiveTop: '进行中（前 5）',
+      wbPageOf: '第 {page} / {total} 页',
+      wbPrev: '上一页',
+      wbNext: '下一页',
+      wbSelectedCount: '已选 {count}',
+      wbOpenPage: '打开页面',
+      wbRedownload: '重新下载',
+      wbHistoryGroup: '按 shortcode / postId 分组',
+      wbHistoryDeleteSkip: '删除历史记录不会删除磁盘文件。',
+      wbBatchImportTxt: '导入 TXT',
+      wbBatchStop: '停止',
+      wbBatchStopped: '已停止 · 入队 {added} · 失败 {failed} · 跳过 {skipped}',
+      wbBatchExportFailed: '导出失败 URL',
+      wbNoFailedUrls: '没有失败 URL',
+      wbFavorite: '收藏',
+      wbUnfavorite: '取消收藏',
+      wbExportSettings: '导出设置 JSON',
+      wbImportSettings: '导入设置 JSON',
+      wbDirectoryPreview: '预览',
+      wbGroupItems: '{key} · {count} 项'
     },
     en: {
       wbNavOverview: 'Overview',
@@ -86,9 +108,33 @@
       wbStatDownloading: 'Downloading',
       wbStatWaiting: 'Waiting',
       wbStatCompleted: 'Completed',
-      wbStatFailed: 'Failed'
+      wbStatFailed: 'Failed',
+      wbStatToday: 'Today done',
+      wbStatSpeed: 'Total speed',
+      wbActiveTop: 'Active (top 5)',
+      wbPageOf: 'Page {page} / {total}',
+      wbPrev: 'Prev',
+      wbNext: 'Next',
+      wbSelectedCount: '{count} selected',
+      wbOpenPage: 'Open page',
+      wbRedownload: 'Redownload',
+      wbHistoryGroup: 'Group by shortcode / postId',
+      wbHistoryDeleteSkip: 'Deleting a history record does not delete files on disk.',
+      wbBatchImportTxt: 'Import TXT',
+      wbBatchStop: 'Stop',
+      wbBatchStopped: 'Stopped · Queued {added} · Failed {failed} · Skipped {skipped}',
+      wbBatchExportFailed: 'Export failed URLs',
+      wbNoFailedUrls: 'No failed URLs',
+      wbFavorite: 'Favorite',
+      wbUnfavorite: 'Unfavorite',
+      wbExportSettings: 'Export settings JSON',
+      wbImportSettings: 'Import settings JSON',
+      wbDirectoryPreview: 'Preview',
+      wbGroupItems: '{key} · {count} items'
     }
   };
+
+  const PAGE_SIZE = 50;
 
   const state = {
     route: 'overview',
@@ -98,9 +144,15 @@
     creators: [],
     taskFilter: 'all',
     taskQuery: '',
+    taskPage: 1,
+    selectedTaskIds: {},
     historyQuery: '',
+    historyPage: 1,
+    historyGroupBy: false,
     settings: { ...DEFAULT_SETTINGS },
     batchItems: [],
+    batchStop: false,
+    batchFailedUrls: [],
     themeController: null,
     refreshTimer: 0
   };
@@ -207,13 +259,88 @@
     if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / 1048576).toFixed(1) + ' MB';
   }
-  function formatSpeed(bps) {
+  function formatSpeed(bps, showZero) {
     const speed = Number(bps) || 0;
-    if (speed < 1) return '';
+    if (speed < 1) return showZero ? '0 B/s' : '';
     if (speed < 1024) return speed + ' B/s';
     if (speed < 1048576) return (speed / 1024).toFixed(1) + ' KB/s';
     return (speed / 1048576).toFixed(1) + ' MB/s';
   }
+
+  function startOfToday() {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+  }
+
+  function pageSlice(items, page) {
+    const totalPages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+    const safePage = Math.min(Math.max(1, page || 1), totalPages);
+    const start = (safePage - 1) * PAGE_SIZE;
+    return {
+      page: safePage,
+      totalPages,
+      items: items.slice(start, start + PAGE_SIZE)
+    };
+  }
+
+  function renderPager(container, page, totalPages, onChange) {
+    if (!container) return;
+    container.replaceChildren();
+    if (totalPages <= 1) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
+    const prev = document.createElement('button');
+    prev.type = 'button';
+    prev.className = 'wb-btn';
+    prev.textContent = t('wbPrev');
+    prev.disabled = page <= 1;
+    prev.addEventListener('click', () => onChange(page - 1));
+    const label = document.createElement('span');
+    label.className = 'wb-meta';
+    label.textContent = t('wbPageOf', { page, total: totalPages });
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.className = 'wb-btn';
+    next.textContent = t('wbNext');
+    next.disabled = page >= totalPages;
+    next.addEventListener('click', () => onChange(page + 1));
+    container.append(prev, label, next);
+  }
+
+  function previewDirectoryTemplate(template, folderLayout) {
+    const values = {
+      author: 'alice',
+      username: 'alice',
+      shortcode: 'ABCDEF',
+      id: 'ABCDEF',
+      type: 'Posts',
+      year: '2026',
+      month: '2026-12',
+      title: 'Sample'
+    };
+    const custom = String(template || '').trim();
+    if (custom) {
+      if (/^[\\/]/.test(custom) || /^[a-zA-Z]:/.test(custom) || /(^|[\\/])\.\.([\\/]|$)/.test(custom)) return '(invalid)';
+      const rendered = custom.replace(/\{([a-zA-Z]+)\}/g, (_, token) => values[token] || '').replace(/\\/g, '/');
+      if (/(^|\/)\.\.(\/|$)/.test(rendered) || rendered.startsWith('/')) return '(invalid)';
+      const parts = rendered.split('/').map((part) => part.trim()).filter(Boolean);
+      return parts.length ? parts.join('/') + '/' : '(flat)';
+    }
+    const layout = folderLayout || 'flat';
+    if (layout === 'author') return 'Instagram/alice/';
+    if (layout === 'author-type') return 'Instagram/alice/Posts/';
+    if (layout === 'author-month') return 'Instagram/alice/2026-12/';
+    if (layout === 'author-shortcode' || layout === 'archive') return 'Instagram/alice/ABCDEF/';
+    return '(flat)';
+  }
+
+  function selectedTaskIdList() {
+    return Object.keys(state.selectedTaskIds).filter((id) => state.selectedTaskIds[id]);
+  }
+
   function rowCard(item) {
     const row = document.createElement('article');
     row.className = 'wb-row';
@@ -250,22 +377,39 @@
   }
 
   function renderOverview() {
+    const todayStart = startOfToday();
+    const speedBps = state.tasks
+      .filter((task) => task.status === 'downloading')
+      .reduce((sum, task) => sum + (Number(task.speedBps) || 0), 0);
+    const todayCompleted = state.history.filter((item) => {
+      if (item.status !== 'completed') return false;
+      return (Number(item.downloadedAt || item.time) || 0) >= todayStart;
+    }).length + state.tasks.filter((task) => {
+      if (task.status !== 'completed') return false;
+      return (Number(task.downloadedAt || task.updatedAt || task.time) || 0) >= todayStart;
+    }).length;
     const counts = {
       downloading: state.tasks.filter((task) => task.status === 'downloading' || task.status === 'resolving').length,
       waiting: state.tasks.filter((task) => task.status === 'waiting' || task.status === 'paused').length,
       completed: state.tasks.filter((task) => task.status === 'completed').length + state.history.filter((item) => item.status === 'completed').length,
-      failed: state.tasks.filter((task) => task.status === 'failed').length + state.history.filter((item) => item.status === 'failed').length
+      failed: state.tasks.filter((task) => task.status === 'failed').length + state.history.filter((item) => item.status === 'failed').length,
+      today: todayCompleted,
+      speed: formatSpeed(speedBps, true)
     };
     const stats = $('overview-stats');
     stats.replaceChildren();
     [
-      ['wbStatDownloading', counts.downloading],
-      ['wbStatWaiting', counts.waiting],
-      ['wbStatCompleted', counts.completed],
-      ['wbStatFailed', counts.failed]
-    ].forEach(([key, value]) => {
-      const card = document.createElement('div');
-      card.className = 'wb-stat-card';
+      ['wbStatDownloading', counts.downloading, 'tasks'],
+      ['wbStatWaiting', counts.waiting, 'tasks'],
+      ['wbStatToday', counts.today, 'history'],
+      ['wbStatCompleted', counts.completed, 'history'],
+      ['wbStatFailed', counts.failed, 'history'],
+      ['wbStatSpeed', counts.speed, 'tasks']
+    ].forEach(([key, value, route]) => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'wb-stat-card wb-stat-card-btn';
+      card.addEventListener('click', () => setHash(route));
       const label = document.createElement('span');
       label.className = 'label';
       label.textContent = t(key);
@@ -278,10 +422,23 @@
 
     const taskList = $('overview-tasks');
     taskList.replaceChildren();
-    const recentTasks = state.tasks.slice(0, 8);
-    if (!recentTasks.length) taskList.appendChild(emptyNode(t('noTasks')));
-    else recentTasks.forEach((task) => {
+    const head = $('overview-tasks-title');
+    if (head) head.textContent = t('wbActiveTop');
+    const activeTasks = state.tasks
+      .filter((task) => ['downloading', 'resolving', 'waiting', 'paused'].includes(task.status))
+      .slice(0, 5);
+    if (!activeTasks.length) taskList.appendChild(emptyNode(t('noTasks')));
+    else activeTasks.forEach((task) => {
       const { row } = rowCard(task);
+      row.classList.add('wb-row-clickable');
+      row.tabIndex = 0;
+      row.addEventListener('click', () => setHash('tasks'));
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          setHash('tasks');
+        }
+      });
       taskList.appendChild(row);
     });
 
@@ -291,6 +448,15 @@
     if (!recentHistory.length) historyList.appendChild(emptyNode(t('historyEmpty')));
     else recentHistory.forEach((item) => {
       const { row } = rowCard(item);
+      row.classList.add('wb-row-clickable');
+      row.tabIndex = 0;
+      row.addEventListener('click', () => setHash('history'));
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          setHash('history');
+        }
+      });
       historyList.appendChild(row);
     });
   }
@@ -325,20 +491,54 @@
       btn.textContent = label;
       btn.addEventListener('click', () => {
         state.taskFilter = value;
+        state.taskPage = 1;
         renderTasks();
       });
       tabs.appendChild(btn);
     });
 
+    const tasks = filteredTasks();
+    const knownIds = new Set(tasks.map((task) => task.id));
+    Object.keys(state.selectedTaskIds).forEach((id) => {
+      if (!knownIds.has(id)) delete state.selectedTaskIds[id];
+    });
+    const paged = pageSlice(tasks, state.taskPage);
+    state.taskPage = paged.page;
+
+    const selectedIds = selectedTaskIdList();
+    const selectedBar = $('task-selected-bulk');
+    const selectedCount = $('task-selected-count');
+    if (selectedBar) selectedBar.hidden = !selectedIds.length;
+    if (selectedCount) selectedCount.textContent = selectedIds.length ? t('wbSelectedCount', { count: selectedIds.length }) : '';
+
     const list = $('tasks-list');
     list.replaceChildren();
-    const tasks = filteredTasks();
     if (!tasks.length) {
       list.appendChild(emptyNode(t('noTasks')));
+      renderPager($('tasks-pager'), 1, 1, () => {});
       return;
     }
-    tasks.forEach((task) => {
-      const { row, actions } = rowCard(task);
+    paged.items.forEach((task) => {
+      const { row, actions, main } = rowCard(task);
+      row.classList.add('wb-check-row');
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.checked = !!state.selectedTaskIds[task.id];
+      check.addEventListener('change', () => {
+        if (check.checked) state.selectedTaskIds[task.id] = true;
+        else delete state.selectedTaskIds[task.id];
+        renderTasks();
+      });
+      row.insertBefore(check, main);
+      if (task.pageUrl) {
+        const open = document.createElement('a');
+        open.className = 'wb-btn';
+        open.href = task.pageUrl;
+        open.target = '_blank';
+        open.rel = 'noopener';
+        open.textContent = t('wbOpenPage');
+        actions.appendChild(open);
+      }
       taskActions(task).forEach(([action, label]) => {
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -359,6 +559,10 @@
       });
       list.appendChild(row);
     });
+    renderPager($('tasks-pager'), paged.page, paged.totalPages, (nextPage) => {
+      state.taskPage = nextPage;
+      renderTasks();
+    });
   }
 
   function filteredHistory() {
@@ -370,16 +574,81 @@
     });
   }
 
+  async function redownloadHistoryItem(item) {
+    const postId = item.postId || item.videoId || item.shortcode || '';
+    const base = {
+      id: 'rd-' + (item.id || postId || 'item') + '-' + Date.now().toString(36),
+      postId,
+      shortcode: item.shortcode || '',
+      mediaId: item.mediaId || '',
+      index: Number(item.index) || 1,
+      totalCount: Number(item.totalCount) || 1,
+      mediaType: item.mediaType || item.type || 'image',
+      type: item.type || item.mediaType || 'image',
+      author: item.author || '',
+      title: item.title || item.shortcode || postId,
+      pageUrl: item.pageUrl || '',
+      url: item.url || '',
+      format: item.format || '',
+      coverUrl: item.coverUrl || '',
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+      downloadKey: item.downloadKey || '',
+      queue: 'current',
+      forceDuplicate: true
+    };
+    if (!base.url && base.shortcode) {
+      const resolved = await send('INSTAGRAM_DL_RESOLVE_POST_TAB', {
+        shortcode: base.shortcode,
+        kind: /reel/i.test(String(item.pageUrl || '')) ? 'reel' : 'p'
+      }).catch(() => ({ ok: false }));
+      const post = resolved?.post;
+      if (!resolved?.ok || !post?.media?.length) throw new Error(t('actionFailed'));
+      const media = post.media.find((entry) => String(entry.id || '') === String(base.mediaId || ''))
+        || post.media[(Number(base.index) || 1) - 1]
+        || post.media[0];
+      const resource = pickMediaUrl(media, media?.type === 'video' || base.type === 'video');
+      if (!resource?.url) throw new Error(t('actionFailed'));
+      base.url = resource.url;
+      base.postId = post.id || post.shortcode || base.postId;
+      base.shortcode = post.shortcode || base.shortcode;
+      base.pageUrl = post.pageUrl || base.pageUrl;
+      base.author = post.author?.username || base.author;
+      base.title = post.title || base.title;
+      base.coverUrl = media.posterUrl || base.coverUrl;
+      base.width = resource.width || media.width || base.width;
+      base.height = resource.height || media.height || base.height;
+      base.mediaType = media.type === 'video' ? 'video' : 'image';
+      base.type = base.mediaType;
+      base.format = media.type === 'video' ? 'mp4' : (base.format || 'jpg');
+      base.backupUrls = [...(media.videoCandidates || []), ...(media.imageCandidates || [])]
+        .map((candidate) => candidate.url)
+        .filter((url) => url && url !== base.url)
+        .slice(0, 8);
+    }
+    if (!base.url || !base.postId) throw new Error(t('actionFailed'));
+    return send('INSTAGRAM_DL_QUEUE_ADD', { tasks: [base] });
+  }
+
+  function historyGroupKey(item) {
+    return String(item.shortcode || item.postId || item.videoId || item.id || 'unknown');
+  }
+
   function renderHistory() {
     const items = filteredHistory();
-    $('history-summary').textContent = t('historySummary', { shown: items.length, total: state.history.length });
     const list = $('history-list');
     list.replaceChildren();
+    const groupToggle = $('history-group-toggle');
+    if (groupToggle) groupToggle.checked = !!state.historyGroupBy;
+
     if (!items.length) {
+      $('history-summary').textContent = t('historySummary', { shown: 0, total: state.history.length });
       list.appendChild(emptyNode(state.history.length ? t('noHistoryMatch') : t('historyEmpty')));
+      renderPager($('history-pager'), 1, 1, () => {});
       return;
     }
-    items.slice(0, 500).forEach((item) => {
+
+    const appendHistoryRow = (item) => {
       const { row, actions } = rowCard(item);
       if (item.pageUrl) {
         const open = document.createElement('a');
@@ -390,8 +659,103 @@
         open.textContent = t('historyOpen');
         actions.appendChild(open);
       }
+      const redo = document.createElement('button');
+      redo.type = 'button';
+      redo.className = 'wb-btn';
+      redo.textContent = t('wbRedownload');
+      redo.addEventListener('click', async () => {
+        redo.disabled = true;
+        try {
+          await redownloadHistoryItem(item);
+          await refreshData();
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        } finally {
+          redo.disabled = false;
+        }
+      });
+      actions.appendChild(redo);
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'wb-btn wb-btn-danger';
+      del.textContent = t('delete') || 'Delete';
+      del.addEventListener('click', async () => {
+        if (!confirm(t('confirmDeleteHistory') || 'Delete this history record only (files on disk are kept)?')) return;
+        del.disabled = true;
+        try {
+          await send('INSTAGRAM_DL_HISTORY_DELETE', { id: item.id });
+          await refreshData();
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        } finally {
+          del.disabled = false;
+        }
+      });
+      actions.appendChild(del);
       list.appendChild(row);
+    };
+
+    if (state.historyGroupBy) {
+      const groups = new Map();
+      items.forEach((item) => {
+        const key = historyGroupKey(item);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(item);
+      });
+      const groupEntries = [...groups.entries()];
+      const paged = pageSlice(groupEntries, state.historyPage);
+      state.historyPage = paged.page;
+      $('history-summary').textContent = t('historySummary', {
+        shown: paged.items.reduce((sum, [, rows]) => sum + rows.length, 0),
+        total: state.history.length
+      });
+      paged.items.forEach(([key, rows]) => {
+        const header = document.createElement('div');
+        header.className = 'wb-group-head';
+        header.textContent = t('wbGroupItems', { key, count: rows.length });
+        list.appendChild(header);
+        rows.forEach(appendHistoryRow);
+      });
+      renderPager($('history-pager'), paged.page, paged.totalPages, (nextPage) => {
+        state.historyPage = nextPage;
+        renderHistory();
+      });
+      return;
+    }
+
+    const paged = pageSlice(items, state.historyPage);
+    state.historyPage = paged.page;
+    $('history-summary').textContent = t('historySummary', { shown: paged.items.length, total: state.history.length });
+    paged.items.forEach(appendHistoryRow);
+    renderPager($('history-pager'), paged.page, paged.totalPages, (nextPage) => {
+      state.historyPage = nextPage;
+      renderHistory();
     });
+  }
+
+  async function persistCreators(list) {
+    const payload = list.map((creator) => ({
+      username: creator.username || '',
+      displayName: creator.displayName || '',
+      profileUrl: creator.profileUrl || '',
+      postCount: creator.postCount,
+      updatedAt: creator.updatedAt || creator.savedAt || 0,
+      favorite: creator.favorite === true
+    }));
+    await storageSet({ [CREATORS_KEY]: payload });
+    state.creators = creatorsFromSources(payload, state.history);
+  }
+
+  async function toggleCreatorFavorite(username) {
+    const key = String(username || '').toLowerCase();
+    if (!key) return;
+    const next = state.creators.map((creator) => {
+      if (String(creator.username || '').toLowerCase() !== key) return { ...creator };
+      return { ...creator, favorite: !creator.favorite };
+    });
+    if (!next.some((creator) => String(creator.username || '').toLowerCase() === key)) return;
+    await persistCreators(next);
+    renderCreators();
   }
 
   function renderCreators() {
@@ -403,7 +767,11 @@
       return;
     }
     empty.hidden = true;
-    state.creators.forEach((creator) => {
+    const ordered = [...state.creators].sort((a, b) => {
+      if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
+      return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+    });
+    ordered.forEach((creator) => {
       const { row, actions } = rowCard({
         title: creator.username ? '@' + creator.username : (creator.displayName || t('creator')),
         author: creator.displayName || '',
@@ -414,6 +782,21 @@
       row.querySelector('.wb-badge').textContent = creator.postCount != null
         ? t('listVideoCount', { count: creator.postCount })
         : t('creator');
+      const fav = document.createElement('button');
+      fav.type = 'button';
+      fav.className = 'wb-btn' + (creator.favorite ? ' wb-btn-primary' : '');
+      fav.textContent = creator.favorite ? t('wbUnfavorite') : t('wbFavorite');
+      fav.addEventListener('click', async () => {
+        fav.disabled = true;
+        try {
+          await toggleCreatorFavorite(creator.username);
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        } finally {
+          fav.disabled = false;
+        }
+      });
+      actions.appendChild(fav);
       if (creator.profileUrl || creator.username) {
         const open = document.createElement('a');
         open.className = 'wb-btn';
@@ -476,7 +859,12 @@
   function renderBatch() {
     const list = $('batch-list');
     list.replaceChildren();
-    if (!state.batchItems.length) return;
+    const exportFailed = $('btn-batch-export-failed');
+    if (exportFailed) exportFailed.disabled = !state.batchFailedUrls.length;
+    if (!state.batchItems.length) {
+      $('btn-batch-submit').disabled = true;
+      return;
+    }
     state.batchItems.forEach((item, index) => {
       const row = document.createElement('label');
       row.className = 'wb-row wb-check-row';
@@ -688,11 +1076,12 @@
         ['author', t('folderAuthor') || 'By author'],
         ['author-type', t('folderAuthorType') || 'Author + type'],
         ['author-month', t('folderAuthorMonth') || 'Author + month'],
-        ['author-shortcode', t('folderAuthorShortcode') || 'Author + shortcode']
+        ['author-shortcode', t('folderAuthorShortcode') || 'Author + shortcode'],
+        ['archive', t('folderArchive') || 'Archive']
       ], (value) => saveSettings({
         folderLayout: value,
         creatorFolders: value !== 'flat',
-        carouselFolders: value !== 'flat'
+        carouselFolders: value === 'author-shortcode' || value === 'archive'
       }));
       switchRow(form, t('saveMetadata') || 'Save metadata', prefs.saveMetadata === true, (checked) => saveSettings({ saveMetadata: checked }));
       switchRow(form, t('zipPackaging') || 'ZIP packaging', prefs.zipPackaging === true, (checked) => saveSettings({ zipPackaging: checked }));
@@ -708,6 +1097,24 @@
       const hint = document.createElement('p');
       hint.className = 'wb-meta';
       hint.textContent = t('availableFields', { fields: '{title} {author} {id} {shortcode} {mediaId} {index} {type} {quality} {format} {date} {year} {month}' });
+      const dirField = document.createElement('label');
+      dirField.className = 'wb-field';
+      const dirSpan = document.createElement('span');
+      dirSpan.textContent = t('directoryTemplate') || 'Custom directory';
+      const dirInput = document.createElement('input');
+      dirInput.className = 'wb-input';
+      dirInput.maxLength = 180;
+      dirInput.placeholder = '{author}/{year}/{month}';
+      dirInput.value = prefs.directoryTemplate || '';
+      const dirPreview = document.createElement('p');
+      dirPreview.className = 'wb-meta';
+      const updateDirPreview = () => {
+        dirPreview.textContent = (t('wbDirectoryPreview') || 'Preview') + ': '
+          + previewDirectoryTemplate(dirInput.value, prefs.folderLayout || 'flat');
+      };
+      updateDirPreview();
+      dirInput.addEventListener('input', updateDirPreview);
+      dirField.append(dirSpan, dirInput);
       const mediaNote = document.createElement('p');
       mediaNote.className = 'wb-meta';
       mediaNote.textContent = t('mediaProcessingUnavailable') || 'Audio extract / image convert are not available in this MV3 build.';
@@ -716,11 +1123,23 @@
       saveBtn.className = 'wb-btn wb-btn-primary';
       saveBtn.textContent = t('saveSettings');
       saveBtn.addEventListener('click', async () => {
-        await saveSettings({ filenameTemplate: input.value.trim() || DEFAULT_SETTINGS.filenameTemplate });
-        hint.textContent = t('wbSaved');
+        const directoryTemplate = dirInput.value.trim();
+        try {
+          if (directoryTemplate && DownloaderKit.settings?.validateDirectoryTemplate) {
+            DownloaderKit.settings.validateDirectoryTemplate(directoryTemplate);
+          }
+          await saveSettings({
+            filenameTemplate: input.value.trim() || DEFAULT_SETTINGS.filenameTemplate,
+            directoryTemplate
+          });
+          hint.textContent = t('wbSaved');
+          updateDirPreview();
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        }
       });
       field.append(span, input);
-      form.append(field, hint, mediaNote, saveBtn);
+      form.append(field, hint, dirField, dirPreview, mediaNote, saveBtn);
     }
 
     if (state.settingsSection === 'appearance') {
@@ -737,6 +1156,45 @@
     }
 
     if (state.settingsSection === 'data') {
+      const exportSettings = document.createElement('button');
+      exportSettings.type = 'button';
+      exportSettings.className = 'wb-btn';
+      exportSettings.textContent = t('wbExportSettings');
+      exportSettings.addEventListener('click', async () => {
+        try {
+          const result = await send('INSTAGRAM_DL_SETTINGS_GET');
+          const payload = result?.settings || state.settings;
+          const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+          downloadBlob('instagram-settings-' + stamp + '.json', new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        }
+      });
+      const importInput = document.createElement('input');
+      importInput.type = 'file';
+      importInput.accept = 'application/json,.json';
+      importInput.hidden = true;
+      const importSettings = document.createElement('button');
+      importSettings.type = 'button';
+      importSettings.className = 'wb-btn';
+      importSettings.textContent = t('wbImportSettings');
+      importSettings.addEventListener('click', () => importInput.click());
+      importInput.addEventListener('change', async () => {
+        const file = importInput.files && importInput.files[0];
+        importInput.value = '';
+        if (!file) return;
+        try {
+          const parsed = JSON.parse(await file.text());
+          const patch = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed)
+            : null;
+          if (!patch) throw new Error(t('actionFailed'));
+          await saveSettings(patch);
+          renderSettings();
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        }
+      });
       const clearHistory = document.createElement('button');
       clearHistory.type = 'button';
       clearHistory.className = 'wb-btn wb-btn-danger';
@@ -763,7 +1221,7 @@
         if (!confirm(t('resetDownloadIndexConfirm') || 'Reset completed-media index? History files stay.')) return;
         await send('INSTAGRAM_DL_INDEX_RESET', { confirm: true });
       });
-      form.append(clearHistory, clearAll, resetIndex);
+      form.append(exportSettings, importSettings, importInput, clearHistory, clearAll, resetIndex);
     }
 
     if (state.settingsSection === 'about') {
@@ -866,14 +1324,28 @@
   }
 
   function creatorsFromSources(storedCreators, history) {
+    const favoriteMap = new Map();
+    (Array.isArray(storedCreators) ? storedCreators : []).forEach((item) => {
+      const username = String(item.username || item.author || '').replace(/^@/, '').trim();
+      if (!username) return;
+      favoriteMap.set(username.toLowerCase(), item.favorite === true);
+    });
     if (Array.isArray(storedCreators) && storedCreators.length) {
-      return storedCreators.map((item) => ({
-        username: item.username || item.author || '',
-        displayName: item.displayName || item.name || '',
-        profileUrl: item.profileUrl || (item.username ? 'https://www.instagram.com/' + item.username + '/' : ''),
-        postCount: item.postCount,
-        updatedAt: item.updatedAt || item.savedAt || 0
-      })).filter((item) => item.username || item.displayName);
+      return storedCreators.map((item) => {
+        const username = item.username || item.author || '';
+        return {
+          username,
+          displayName: item.displayName || item.name || '',
+          profileUrl: item.profileUrl || (username ? 'https://www.instagram.com/' + username + '/' : ''),
+          postCount: item.postCount,
+          updatedAt: item.updatedAt || item.savedAt || 0,
+          favorite: item.favorite === true || favoriteMap.get(String(username).toLowerCase()) === true
+        };
+      }).filter((item) => item.username || item.displayName)
+        .sort((a, b) => {
+          if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
+          return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
+        });
     }
     const map = new Map();
     (history || []).forEach((item) => {
@@ -884,13 +1356,18 @@
         displayName: username,
         profileUrl: 'https://www.instagram.com/' + username + '/',
         postCount: 0,
-        updatedAt: 0
+        updatedAt: 0,
+        favorite: favoriteMap.get(username.toLowerCase()) === true
       };
       prev.postCount += 1;
       prev.updatedAt = Math.max(prev.updatedAt, Number(item.time || item.downloadedAt) || 0);
+      prev.favorite = prev.favorite || favoriteMap.get(username.toLowerCase()) === true;
       map.set(username.toLowerCase(), prev);
     });
-    return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+    return [...map.values()].sort((a, b) => {
+      if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
   }
 
   async function refreshData() {
@@ -945,10 +1422,17 @@
 
     $('task-search').addEventListener('input', (event) => {
       state.taskQuery = event.target.value || '';
+      state.taskPage = 1;
       renderTasks();
     });
     $('history-search').addEventListener('input', (event) => {
       state.historyQuery = event.target.value || '';
+      state.historyPage = 1;
+      renderHistory();
+    });
+    $('history-group-toggle')?.addEventListener('change', (event) => {
+      state.historyGroupBy = !!event.target.checked;
+      state.historyPage = 1;
       renderHistory();
     });
 
@@ -966,12 +1450,47 @@
       }
     });
 
+    $('task-selected-bulk')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-selected-bulk]');
+      if (!btn) return;
+      const action = btn.dataset.selectedBulk;
+      const ids = selectedTaskIdList();
+      if (!ids.length) return;
+      btn.disabled = true;
+      try {
+        // QUEUE_BULK has no ids filter — loop QUEUE_CONTROL per selected id.
+        for (const id of ids) {
+          await send('INSTAGRAM_DL_QUEUE_CONTROL', { id, action }).catch(() => null);
+        }
+        state.selectedTaskIds = {};
+        await refreshData();
+      } catch (error) {
+        alert(error.message || t('actionFailed'));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     $('btn-export-csv').addEventListener('click', () => exportHistory('csv'));
     $('btn-export-json').addEventListener('click', () => exportHistory('json'));
     $('btn-history-clear').addEventListener('click', async () => {
       if (!confirm(t('historyClearConfirm'))) return;
       await send('INSTAGRAM_DL_HISTORY_CLEAR');
       await refreshData();
+    });
+
+    $('btn-batch-file')?.addEventListener('click', () => $('batch-file')?.click());
+    $('batch-file')?.addEventListener('change', async () => {
+      const file = $('batch-file')?.files && $('batch-file').files[0];
+      if ($('batch-file')) $('batch-file').value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const current = String($('batch-input').value || '').trim();
+        $('batch-input').value = current ? (current + '\n' + text) : text;
+      } catch (error) {
+        alert(error.message || t('actionFailed'));
+      }
     });
 
     $('btn-batch-parse').addEventListener('click', () => {
@@ -993,6 +1512,19 @@
       renderBatch();
     });
 
+    $('btn-batch-stop')?.addEventListener('click', () => {
+      state.batchStop = true;
+    });
+
+    $('btn-batch-export-failed')?.addEventListener('click', () => {
+      if (!state.batchFailedUrls.length) {
+        alert(t('wbNoFailedUrls'));
+        return;
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      downloadBlob('instagram-batch-failed-' + stamp + '.txt', new Blob([state.batchFailedUrls.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' }));
+    });
+
     $('btn-batch-submit').addEventListener('click', async () => {
       const selected = state.batchItems.filter((item) => item.selected !== false && (item.kind === 'p' || item.kind === 'reel'));
       if (!selected.length) {
@@ -1000,19 +1532,36 @@
         return;
       }
       const btn = $('btn-batch-submit');
+      const stopBtn = $('btn-batch-stop');
       btn.disabled = true;
+      if (stopBtn) stopBtn.hidden = false;
+      state.batchStop = false;
+      state.batchFailedUrls = [];
       let added = 0;
       let failed = 0;
       let skipped = 0;
+      let stopped = false;
       for (let i = 0; i < selected.length; i += 1) {
+        if (state.batchStop) {
+          stopped = true;
+          break;
+        }
         $('batch-status').textContent = t('wbResolveProgress', { current: i + 1, total: selected.length });
         const result = await resolveAndQueueItem(selected[i]);
         if (result.status === 'added') added += result.added || 1;
         else if (result.status === 'skipped') skipped += 1;
-        else failed += 1;
+        else {
+          failed += 1;
+          if (selected[i].url) state.batchFailedUrls.push(selected[i].url);
+        }
       }
-      $('batch-status').textContent = t('wbBatchDone', { added, failed, skipped });
+      $('batch-status').textContent = stopped
+        ? t('wbBatchStopped', { added, failed, skipped })
+        : t('wbBatchDone', { added, failed, skipped });
+      state.batchStop = false;
       btn.disabled = false;
+      if (stopBtn) stopBtn.hidden = true;
+      renderBatch();
       await refreshData();
     });
 

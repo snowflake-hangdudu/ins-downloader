@@ -52,6 +52,7 @@ const api = {
   runtime: {
     id: extensionId,
     getManifest: () => ({ version: '1.0.0' }),
+    getURL: (value) => 'chrome-extension://' + extensionId + '/' + String(value || '').replace(/^\/+/, ''),
     onMessage: event('message'),
     onStartup: event('startup'),
     onInstalled: event('installed'),
@@ -201,8 +202,9 @@ vm.runInContext(readFileSync(path.join(root, 'background.js'), 'utf8'), context,
 function send(message) {
   return new Promise((resolve, reject) => {
     let asyncResponse = false;
+    const sender = { id: extensionId, url: 'chrome-extension://' + extensionId + '/workbench/index.html' };
     for (const listener of listeners.message) {
-      const result = listener(message, {}, resolve);
+      const result = listener(message, sender, resolve);
       if (result === true) asyncResponse = true;
       else if (result && typeof result.then === 'function') result.then(resolve, reject);
     }
