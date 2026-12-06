@@ -999,9 +999,12 @@
       publishDate,
       downloadDate: new Date().toISOString().slice(0, 10)
     };
-    const template = prefs.filenameTemplate || shell.settings?.current?.()?.filenameTemplate || DEFAULT_PREFS.filenameTemplate;
-    let name = DownloaderKit.settings?.filename?.(template, meta, format)
-      || shell.settings?.filename?.(meta, format)
+    // Prefer the live filename UI store, then prefs, then default (matches 1.0.0 shell-first behavior).
+    const template = shell.settings?.current?.()?.filenameTemplate
+      || prefs.filenameTemplate
+      || DEFAULT_PREFS.filenameTemplate;
+    let name = shell.settings?.filename?.(meta, format)
+      || DownloaderKit.settings?.filename?.(template, meta, format)
       || (meta.title + '.' + format);
     return Model.postDownloadFilename(prefs, post, name, media?.index || 1, template);
   }
@@ -1047,15 +1050,24 @@
     }
     try {
       const blob = DownloaderKit.zipStore.toBlob(files);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = (post.shortcode || post.id || 'instagram') + '.zip';
-      a.rel = 'noopener';
-      document.documentElement.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      if (blob.size > 20 * 1024 * 1024) {
+        setStatus(t('zipTooLarge') || 'ZIP exceeds size limit; use ordinary download.', 'warn');
+        return { added: 0, failed };
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || new Error('read failed'));
+        reader.readAsDataURL(blob);
+      });
+      const filename = Model.folderPrefix(prefs, post)
+        + (post.shortcode || post.id || 'instagram') + '.zip';
+      const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
+        dataUrl,
+        filename,
+        saveAs: prefs.downloadLocation === 'ask'
+      });
+      if (!saved?.ok) throw new Error(saved?.error || t('zipFailed') || 'ZIP failed');
       setStatus((t('zipReady') || 'ZIP ready') + ' · ' + files.length, 'info');
       return { added: 1, failed };
     } catch (error) {
@@ -2488,6 +2500,7 @@
       try {
         filenameSave = filenameSave.catch(() => {}).then(() => shell.settings.save(nextTemplate));
         await filenameSave;
+        await savePrefs({ filenameTemplate: nextTemplate });
         if (activeMode === 'current') renderCurrent();
         status.textContent = showOk ? t('saved') : '';
       } catch (err) {
@@ -2513,6 +2526,7 @@
       try {
         filenameSave = filenameSave.catch(() => {}).then(() => shell.settings.save(DEFAULT_PREFS.filenameTemplate));
         const saved = await filenameSave;
+        await savePrefs({ filenameTemplate: DEFAULT_PREFS.filenameTemplate });
         applyForm(saved);
         if (activeMode === 'current') renderCurrent();
         status.textContent = t('restored');
@@ -2520,9 +2534,15 @@
         status.textContent = err?.message || t('restoreFailed');
       }
     });
-    shell.settings?.ready?.then(() => applyForm(shell.settings.current())).catch((err) => {
-      status.textContent = err?.message || t('loadFailed');
-    });
+    Promise.resolve(shell.settings?.ready)
+      .then(() => {
+        const fromShell = shell.settings?.current?.()?.filenameTemplate;
+        applyForm({ filenameTemplate: fromShell || prefs.filenameTemplate || DEFAULT_PREFS.filenameTemplate });
+      })
+      .catch((err) => {
+        applyForm({ filenameTemplate: prefs.filenameTemplate || DEFAULT_PREFS.filenameTemplate });
+        status.textContent = err?.message || t('loadFailed');
+      });
     shell.theme?.ready?.then(() => renderThemeOptions()).catch(() => {});
   }
 
@@ -2776,7 +2796,23 @@
   EXT.runtime.onMessage.addListener((message, _sender, respond) => {
     if (message?.type === 'INSTAGRAM_DL_GET_POST') {
       const shortcode = String(message.shortcode || '');
-      respond({ ok: true, post: snapshot.post?.shortcode === shortcode ? snapshot.post : null });
+      const storyId = String(message.storyId || '');
+      const highlightId = String(message.highlightId || '');
+      const username = String(message.username || '');
+      let post = null;
+      if (shortcode) {
+        post = snapshot.post?.shortcode === shortcode ? snapshot.post : null;
+      } else if (message.kind === 'story' || message.kind === 'highlight') {
+        const target = storyId || highlightId;
+        const candidate = snapshot.post;
+        if (candidate) {
+          const userOk = !username || String(candidate.author?.username || '').toLowerCase() === username.toLowerCase();
+          const idOk = !target || Model.storyIdentityMatch(candidate, target)
+            || (highlightId && String(candidate.highlightId || '') === highlightId);
+          if (userOk && idOk) post = candidate;
+        }
+      }
+      respond({ ok: true, post });
       return undefined;
     }
     if (message?.type === 'INSTAGRAM_DL_GET_INFO') {

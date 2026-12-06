@@ -77,9 +77,16 @@
     let directoryTemplate = '';
     try { directoryTemplate = validateDirectoryTemplate(raw?.directoryTemplate || ''); }
     catch (_) { directoryTemplate = ''; }
-    let filenameTemplate = '{title}';
-    try { filenameTemplate = validate(raw?.filenameTemplate || '{title}'); }
-    catch (_) { filenameTemplate = '{title}'; }
+    let filenameTemplate = '{title} - {author}';
+    try { filenameTemplate = validate(raw?.filenameTemplate || '{title} - {author}'); }
+    catch (_) {
+      // Keep a previously stored custom template when present but only soft-invalid under other keys.
+      filenameTemplate = typeof raw?.filenameTemplate === 'string' && raw.filenameTemplate.trim()
+        ? raw.filenameTemplate.trim().slice(0, 180)
+        : '{title} - {author}';
+      try { filenameTemplate = validate(filenameTemplate); }
+      catch (_) { filenameTemplate = '{title} - {author}'; }
+    }
     const concurrent = Math.min(3, Math.max(1, Number(raw?.maxConcurrentDownloads) || 1));
     return {
       version: Math.max(1, Number(raw?.version) || 1),

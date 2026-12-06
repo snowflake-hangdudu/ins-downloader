@@ -88,7 +88,11 @@ const api = {
     },
     async search(query) {
       const requested = Array.isArray(query) ? query[0] : query;
-      return [...nativeItems.values()].filter((item) => !requested?.id || item.id === requested.id).map((item) => ({ ...item }));
+      return [...nativeItems.values()].filter((item) => {
+        if (requested?.id && item.id !== requested.id) return false;
+        if (requested?.url && item.url !== requested.url) return false;
+        return true;
+      }).map((item) => ({ ...item }));
     },
     async pause(id) {
       const item = nativeItems.get(id);
@@ -248,6 +252,8 @@ const postPath = 'Coffee time/Coffee time - 01.mp4';
 await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [task('1001', 'task-1001', { filename: postPath })] });
 await waitFor(() => nativeOptions.length === 1 && typeof firstGate.resolve === 'function', 'first download start');
 assert.equal(nativeOptions[0].filename, postPath, 'relative folder paths are preserved for V1.2 layouts');
+assert.ok(stored['instagram-dl-tasks-v1'][0].requestUrl, 'persist requestUrl for reconcile rebinding');
+assert.match(stored['instagram-dl-tasks-v1'][0].requestUrl, /#instagram-dl-/);
 const suggested = await new Promise(resolve => listeners.determiningFilename[0](nativeItems.get(1), resolve));
 assert.equal(suggested.filename, postPath, 'suggest keeps relative folder filename');
 assert.equal(suggested.conflictAction, 'uniquify');

@@ -285,10 +285,28 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
 });
 
 async function resolvePostInTab(message) {
+  const kindRaw = text(message?.kind, 20);
   const shortcode = text(message?.shortcode, 80);
-  if (!/^[a-zA-Z0-9_-]{3,40}$/.test(shortcode)) return { ok: false };
-  const kind = message?.kind === 'reel' ? 'reel' : 'p';
-  const url = 'https://www.instagram.com/' + kind + '/' + shortcode + '/';
+  const username = text(message?.username, 40);
+  const storyId = text(message?.storyId, 80);
+  const highlightId = text(message?.highlightId, 80);
+  let url = '';
+  let query = { type: 'INSTAGRAM_DL_GET_POST' };
+  if (kindRaw === 'highlight') {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(highlightId)) return { ok: false };
+    url = 'https://www.instagram.com/stories/highlights/' + highlightId + '/';
+    query = { type: 'INSTAGRAM_DL_GET_POST', kind: 'highlight', highlightId, storyId };
+  } else if (kindRaw === 'story') {
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(username)) return { ok: false };
+    url = 'https://www.instagram.com/stories/' + encodeURIComponent(username) + '/'
+      + (storyId ? encodeURIComponent(storyId) + '/' : '');
+    query = { type: 'INSTAGRAM_DL_GET_POST', kind: 'story', username, storyId };
+  } else {
+    if (!/^[a-zA-Z0-9_-]{3,40}$/.test(shortcode)) return { ok: false };
+    const kind = kindRaw === 'reel' ? 'reel' : 'p';
+    url = 'https://www.instagram.com/' + kind + '/' + shortcode + '/';
+    query = { type: 'INSTAGRAM_DL_GET_POST', shortcode, kind };
+  }
   if (!EXT.tabs?.create || !EXT.tabs?.sendMessage || !EXT.tabs?.remove) return { ok: false };
   const tabCall = (name, args) => {
     if (typeof browser !== 'undefined' && EXT === browser) return EXT.tabs[name](...args);
@@ -303,15 +321,30 @@ async function resolvePostInTab(message) {
   try {
     const deadline = Date.now() + 15000;
     while (Date.now() < deadline) {
-      const result = await tabCall('sendMessage',
-        [created.id, { type: 'INSTAGRAM_DL_GET_POST', shortcode }]).catch(() => null);
+      const result = await tabCall('sendMessage', [created.id, query]).catch(() => null);
       const post = result?.post;
       const hasResource = !post?.isPartial && post?.media?.length && (!post.expectedMediaCount || post.media.length >= post.expectedMediaCount) && post.media.every((media) => {
-        const candidates = kind === 'reel' ? (media.type === 'video' ? media.videoCandidates : [])
-          : (media.type === 'video' ? media.videoCandidates : media.imageCandidates);
+        const candidates = media.type === 'video' ? media.videoCandidates : media.imageCandidates;
         return (candidates || []).some((candidate) => allowedMediaUrl(candidate.url));
       });
-      if (post?.shortcode === shortcode && hasResource) return { ok: true, post };
+      if (!hasResource) {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        continue;
+      }
+      if (query.shortcode) {
+        if (post?.shortcode === query.shortcode) return { ok: true, post };
+      } else if (query.kind === 'story') {
+        const userOk = !query.username || String(post?.author?.username || '').toLowerCase() === query.username.toLowerCase();
+        const idOk = !query.storyId || String(post?.id || '') === query.storyId
+          || String(post?.shortcode || '') === query.storyId
+          || (post?.media || []).some((item) => String(item?.id || '') === query.storyId);
+        if (userOk && idOk) return { ok: true, post };
+      } else if (query.kind === 'highlight') {
+        const idOk = !query.highlightId || String(post?.highlightId || '') === query.highlightId
+          || String(post?.id || '') === query.highlightId
+          || (post?.media || []).some((item) => String(item?.id || '') === query.highlightId || String(item?.id || '') === query.storyId);
+        if (idOk) return { ok: true, post };
+      }
       await new Promise((resolve) => setTimeout(resolve, 450));
     }
     return { ok: false };
@@ -369,7 +402,14 @@ function safeFilename(value, task) {
   if (/^[\\/]/.test(raw) || /^[a-zA-Z]:/.test(raw) || raw.includes('..')) return fallback;
   const parts = raw.split(/[\\/]/).map((part) => sanitizePathSegment(part)).filter(Boolean);
   if (!parts.length) return fallback;
-  const filePart = withExtension(parts.pop(), ext);
+  let filePart = withExtension(parts.pop(), ext);
+  // Keep relative directories; shorten the leaf (then parent segments) before flattening.
+  while (parts.length && (parts.join('/').length + 1 + filePart.length) > 240) {
+    const last = parts[parts.length - 1];
+    if (last.length > 12) parts[parts.length - 1] = last.slice(0, Math.max(8, last.length - 8));
+    else parts.pop();
+  }
+  if (filePart.length > 180) filePart = withExtension(filePart.slice(0, 160), ext);
   const dir = parts.join('/');
   const full = dir ? (dir + '/' + filePart) : filePart;
   return full.length > 240 ? filePart : full;
@@ -611,10 +651,14 @@ function sameMediaItem(left, right) {
 function isTrustedSender(sender) {
   if (!sender) return false;
   if (sender.id && sender.id !== EXT.runtime.id) return false;
+  // Same-extension pages (popup/workbench/options) are trusted even when origin omits a trailing slash.
+  if (sender.id === EXT.runtime.id) return true;
   const url = String(sender.url || sender.origin || '');
   if (!url) return true;
   try {
-    if (url.startsWith(EXT.runtime.getURL(''))) return true;
+    const extensionRoot = String(EXT.runtime.getURL('') || '').replace(/\/+$/, '');
+    const normalized = url.replace(/\/+$/, '');
+    if (extensionRoot && (normalized === extensionRoot || normalized.startsWith(extensionRoot + '/'))) return true;
     const host = new URL(url).hostname.toLowerCase();
     return host === 'instagram.com' || host.endsWith('.instagram.com');
   } catch (_) {
@@ -863,9 +907,21 @@ function makeAttemptId() {
 }
 
 async function findOwnedDownloadForTask(task) {
-  const requestUrl = downloadRequestUrl(task.url);
-  if (!requestUrl) return null;
-  const items = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ url: requestUrl }]).catch(() => []);
+  // Never mint a fresh hash here — that can never match the in-flight download.
+  const requestUrl = text(task.requestUrl, 4500);
+  let items = [];
+  if (requestUrl) {
+    items = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ url: requestUrl }]).catch(() => []) || [];
+  }
+  if (!items.length) {
+    const recent = await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{
+      orderBy: ['-startTime'],
+      limit: 40
+    }]).catch(() => []) || [];
+    items = recent.filter((item) =>
+      sameDownloadResource(item.url, task.url) || sameDownloadResource(item.finalUrl, task.url)
+      || (requestUrl && (item.url === requestUrl || item.finalUrl === requestUrl)));
+  }
   const owned = (items || []).filter((item) => ownedDownload(item));
   const active = owned.filter((item) => item.state === 'in_progress');
   if (active.length === 1) return active[0];
@@ -936,6 +992,7 @@ async function schedule() {
           }
           const finalFilename = safeFilename(task.filename, task);
           const requestUrl = downloadRequestUrl(task.url);
+          task.requestUrl = requestUrl;
           rememberRequestedFilename(requestUrl, finalFilename);
           try {
             task.downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
@@ -943,6 +1000,7 @@ async function schedule() {
             }]);
           } catch (error) {
             requestedFilenames.delete(requestUrl);
+            task.requestUrl = '';
             throw error;
           }
           task.updatedAt = now();
@@ -1343,15 +1401,49 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       }
       const merged = { ...(state.settings || {}) };
       for (const key of allowed) {
-        if (Object.prototype.hasOwnProperty.call(patch, key)) merged[key] = patch[key];
+        if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+        if (key === 'filenameTemplate') {
+          merged.filenameTemplate = DownloaderKit.settings?.validate
+            ? DownloaderKit.settings.validate(patch.filenameTemplate)
+            : text(patch.filenameTemplate, 180);
+          continue;
+        }
+        if (key === 'directoryTemplate') {
+          merged.directoryTemplate = DownloaderKit.settings?.validateDirectoryTemplate
+            ? DownloaderKit.settings.validateDirectoryTemplate(patch.directoryTemplate)
+            : text(patch.directoryTemplate, 180);
+          continue;
+        }
+        if (key === 'folderLayout') {
+          merged.folderLayout = ['flat', 'author', 'author-type', 'author-month', 'author-shortcode', 'archive'].includes(patch.folderLayout)
+            ? patch.folderLayout : (merged.folderLayout || 'flat');
+          continue;
+        }
+        if (key === 'maxConcurrentDownloads') {
+          const n = Number(patch.maxConcurrentDownloads);
+          merged.maxConcurrentDownloads = n === 2 || n === 3 ? n : 1;
+          continue;
+        }
+        if (typeof patch[key] === 'boolean' || typeof patch[key] === 'string' || typeof patch[key] === 'number') {
+          merged[key] = patch[key];
+        }
       }
       merged.revision = (Number(state.settings?.revision) || 0) + 1;
-      const next = DownloaderKit.settings?.normalizePrefs
-        ? DownloaderKit.settings.normalizePrefs(merged)
-        : merged;
-      next.revision = merged.revision;
-      await DownloaderKit.runtime.storageSet({ [SETTINGS_KEY]: next }, EXT);
-      return { ok: true, settings: next, revision: next.revision };
+      merged.version = Math.max(1, Number(merged.version) || 1);
+      await DownloaderKit.runtime.storageSet({ [SETTINGS_KEY]: merged }, EXT);
+      return { ok: true, settings: merged, revision: merged.revision };
+    }
+    if (type === 'INSTAGRAM_DL_SAVE_FILE') {
+      const dataUrl = text(message.dataUrl, 12 * 1024 * 1024);
+      const filename = safeFilename(message.filename || 'instagram.zip', { type: 'image', format: 'zip', author: 'instagram', postId: 'zip' });
+      if (!/^data:/i.test(dataUrl)) throw new Error(await t('invalidAction'));
+      const downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
+        url: dataUrl,
+        filename,
+        conflictAction: 'uniquify',
+        saveAs: message.saveAs === true
+      }]);
+      return { ok: true, downloadId, filename };
     }
     if (type === 'INSTAGRAM_DL_HISTORY_EXPORT') {
       const format = message.format === 'csv' ? 'csv' : 'json';
