@@ -152,13 +152,48 @@ EXT.downloads.onDeterminingFilename?.addListener((item, suggest) => {
 
 // IndexedDB belongs to the extension origin, independent of Instagram page storage.
 let resourceDbPromise;
+function resourceRecordId(scopeKey, shortcode) {
+  return String(scopeKey || '') + '\0' + String(shortcode || '');
+}
 function resourceDb() {
   if (!resourceDbPromise) resourceDbPromise = new Promise((resolve, reject) => {
-    const request = indexedDB.open('instagram-resource-cache', 1);
-    request.onupgradeneeded = () => {
-      const store = request.result.createObjectStore('posts', { keyPath: 'shortcode' });
-      store.createIndex('savedAt', 'savedAt');
-      request.result.createObjectStore('meta');
+    const request = indexedDB.open('instagram-resource-cache', 2);
+    request.onupgradeneeded = (event) => {
+      const db = request.result;
+      const names = db.objectStoreNames;
+      const has = (name) => !!(names && typeof names.contains === 'function' && names.contains(name));
+      if (!has('meta')) db.createObjectStore('meta');
+      if (!has('posts_v2')) {
+        const store = db.createObjectStore('posts_v2', { keyPath: 'id' });
+        store.createIndex('savedAt', 'savedAt');
+        store.createIndex('shortcode', 'shortcode');
+      }
+      const oldVersion = Number(event?.oldVersion) || 0;
+      if (oldVersion >= 1 && oldVersion < 2 && has('posts')) {
+        const tx = event.target.transaction;
+        const oldStore = tx.objectStore('posts');
+        const next = tx.objectStore('posts_v2');
+        const cursorRequest = oldStore.openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          const entry = cursor.value || {};
+          const shortcode = String(entry.shortcode || entry.post?.shortcode || '');
+          const scope = String(entry.scopeKey || entry.post?.scopeKey || 'unknown');
+          if (shortcode) {
+            next.put({
+              id: resourceRecordId(scope, shortcode),
+              shortcode,
+              post: entry.post || null,
+              bytes: Number(entry.bytes) || 0,
+              savedAt: Number(entry.savedAt) || Date.now(),
+              scopeKey: scope,
+              legacy: scope === 'unknown'
+            });
+          }
+          cursor.continue();
+        };
+      }
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => { resourceDbPromise = null; reject(request.error); };
@@ -280,12 +315,12 @@ async function rememberCompletedIndex(task) {
 }
 async function clearResourceCache() {
   const db = await resourceDb();
+  const names = ['meta', 'posts', 'posts_v2'].filter((name) => db.objectStoreNames.contains(name));
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['posts', 'meta'], 'readwrite');
+    const tx = db.transaction(names, 'readwrite');
     tx.oncomplete = () => resolve({ ok: true, cleared: 'all' });
     tx.onabort = () => reject(tx.error || new Error('Resource cache clear aborted'));
-    tx.objectStore('posts').clear();
-    tx.objectStore('meta').clear();
+    names.forEach((name) => tx.objectStore(name).clear());
   });
 }
 
@@ -294,8 +329,8 @@ async function clearResourceCacheByScope(scopeKey) {
   if (!scope) return clearResourceCache();
   const db = await resourceDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['posts', 'meta'], 'readwrite');
-    const store = tx.objectStore('posts');
+    const tx = db.transaction(['posts_v2', 'meta'], 'readwrite');
+    const store = tx.objectStore('posts_v2');
     const meta = tx.objectStore('meta');
     let removed = 0;
     let removedBytes = 0;
@@ -336,10 +371,14 @@ async function resourceCacheRead(codes, scopeKey) {
   const db = await resourceDb();
   const scope = String(scopeKey || '');
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('posts', 'readonly');
+    const tx = db.transaction('posts_v2', 'readonly');
     const posts = [];
+    if (!scope || scope === 'unknown' || scope === 'legacy') {
+      tx.oncomplete = () => resolve({ ok: true, posts: [] });
+      return;
+    }
     [...new Set(codes)].slice(0, 2000).forEach((code) => {
-      const request = tx.objectStore('posts').get(code);
+      const request = tx.objectStore('posts_v2').get(resourceRecordId(scope, code));
       request.onsuccess = () => {
         const post = scopedCachePost(request.result, scope);
         if (post) posts.push(post);
@@ -358,10 +397,11 @@ async function resourceCacheWrite(post, scopeKey) {
   if (bytes > 256 * 1024) return { ok: false };
   const db = await resourceDb();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['posts', 'meta'], 'readwrite');
-    const store = tx.objectStore('posts');
+    const tx = db.transaction(['posts_v2', 'meta'], 'readwrite');
+    const store = tx.objectStore('posts_v2');
     const meta = tx.objectStore('meta');
-    const oldRequest = store.get(post.shortcode);
+    const recordId = resourceRecordId(scope, post.shortcode);
+    const oldRequest = store.get(recordId);
     oldRequest.onsuccess = () => {
       const existing = oldRequest.result;
       const existingScope = String(existing?.scopeKey || existing?.post?.scopeKey || '');
@@ -376,7 +416,7 @@ async function resourceCacheWrite(post, scopeKey) {
         const totals = totalsRequest.result || { count: 0, bytes: 0 };
         totals.count += existing ? 0 : 1;
         totals.bytes += bytes - (existing?.bytes || 0);
-        store.put({ shortcode: post.shortcode, post, bytes, savedAt: Date.now(), scopeKey: scope });
+        store.put({ id: recordId, shortcode: post.shortcode, post, bytes, savedAt: Date.now(), scopeKey: scope });
         const cursorRequest = store.index('savedAt').openCursor();
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
@@ -530,6 +570,8 @@ function text(value, limit) {
 }
 
 function fileExtension(task) {
+  if (task?.type === 'audio' || task?.format === 'm4a') return 'm4a';
+  if (task?.type === 'zip' || task?.format === 'zip') return 'zip';
   const fallback = task?.type === 'image' || task?.type === 'cover' ? 'jpg' : 'mp4';
   const raw = String(task?.format || fallback).toLowerCase();
   return /^[a-z0-9]{1,8}$/.test(raw) ? raw : fallback;
@@ -543,10 +585,16 @@ function withExtension(name, ext) {
   return (base.slice(0, room) || 'instagram') + '.' + fileExt;
 }
 
+function isReservedPathName(value) {
+  const stem = String(value || '').replace(/\.[^.]+$/i, '');
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(String(value || ''))
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem);
+}
+
 function sanitizePathSegment(value) {
   const clean = String(value || '').replace(/[:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim().replace(/[. ]+$/g, '');
   if (!clean || clean === '.' || clean === '..') return '';
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(clean)) return '_' + clean;
+  if (isReservedPathName(clean)) return '_' + clean;
   return clean;
 }
 
@@ -591,7 +639,7 @@ function looksLikeHtmlDump(item) {
 
 function invalidCompletedMedia(task, item) {
   if (!item || looksLikeHtmlDump(item) || item.exists === false) return true;
-  const minBytes = task.type === 'image' || task.type === 'cover' ? 256 : 1024;
+  const minBytes = task.type === 'zip' || task.type === 'audio' ? 32 : (task.type === 'image' || task.type === 'cover' ? 256 : 1024);
   return Math.max(Number(item.bytesReceived) || 0, Number(item.totalBytes) || 0) < minBytes;
 }
 
@@ -806,8 +854,11 @@ function downloadKeyOf(input) {
   const postId = text(input?.postId || input?.videoId, 160);
   const mediaType = text(input?.mediaType || input?.type, 20) || 'image';
   const mediaId = text(input?.mediaId, 160);
-  if (mediaId) return [postId, mediaId, mediaType].join(':');
-  return [postId, String(Number(input?.index) || 1), mediaType].join(':');
+  const variant = text(input?.outputVariant, 20);
+  const base = mediaId
+    ? [postId, mediaId, mediaType].join(':')
+    : [postId, String(Number(input?.index) || 1), mediaType].join(':');
+  return variant && variant !== 'original' ? base + ':' + variant : base;
 }
 
 function sameMediaItem(left, right) {
@@ -843,7 +894,7 @@ function isTrustedSender(sender) {
 }
 
 function normalizeTask(input) {
-  const type = ['video', 'image', 'cover'].includes(input?.type) ? input.type : (input?.mediaType === 'video' ? 'video' : 'image');
+  const type = ['video', 'image', 'cover', 'audio', 'zip'].includes(input?.type) ? input.type : (input?.mediaType === 'video' ? 'video' : 'image');
   const postId = text(input?.postId || input?.videoId, 160);
   const mediaId = text(input?.mediaId, 160);
   const index = Math.max(1, Number(input?.index) || 1);
@@ -862,6 +913,8 @@ function normalizeTask(input) {
     index,
     totalCount: Math.max(1, Number(input?.totalCount) || 1),
     mediaType: type === 'cover' ? 'image' : type,
+    outputVariant: text(input?.outputVariant, 20),
+    plannedMediaIds: (Array.isArray(input?.plannedMediaIds) ? input.plannedMediaIds : []).map((value) => text(value, 80)).filter(Boolean).slice(0, 100),
     videoId: postId,
     creatorId: text(input?.creatorId, 160),
     author: text(input?.author, 160),
@@ -1446,9 +1499,12 @@ function metadataPayload(task, group = [task]) {
     error: item.error || '',
     bytesReceived: Number(item.bytesReceived) || 0
   }));
-  const expected = Math.max(Number(task.totalCount) || 0, media.length);
-  const missing = Math.max(0, expected - media.length);
-  const allDone = media.every((item) => FINISHED.has(item.status)) && missing === 0;
+  const planned = Array.isArray(task.plannedMediaIds) ? task.plannedMediaIds.map((value) => String(value || '')).filter(Boolean) : [];
+  const present = new Set(media.map((item) => String(item.mediaId || '')));
+  const missingIds = planned.filter((id) => !present.has(id));
+  const expected = planned.length ? planned.length : media.length;
+  const missing = planned.length ? missingIds.length : 0;
+  const allDone = media.length > 0 && media.every((item) => FINISHED.has(item.status)) && missing === 0;
   return {
     schemaVersion: 2,
     shortcode: task.shortcode || '',
@@ -1460,6 +1516,8 @@ function metadataPayload(task, group = [task]) {
     publishTime: task.publishTime || null,
     media,
     expectedMediaCount: expected || null,
+    plannedMediaIds: planned,
+    missingMediaIds: missingIds,
     missingCount: missing || 0,
     downloadedAt: now(),
     status: allDone
@@ -1472,9 +1530,7 @@ function sidecarBasePath(task) {
   const name = safeFilename(task.filename, task);
   const slash = name.lastIndexOf('/');
   const dir = slash >= 0 ? name.slice(0, slash + 1) : '';
-  const stem = (slash >= 0 ? name.slice(slash + 1) : name).replace(/\.[a-z0-9]{1,8}$/i, '');
-  // Post-level sidecars: strip trailing media index when present.
-  const postStem = stem.replace(/[-_ ]0*\d+$/, '') || stem || 'instagram';
+  const postStem = sanitizePathSegment(text(task.shortcode || task.postId, 80)) || 'instagram';
   return dir + postStem;
 }
 
@@ -1661,7 +1717,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       const patch = message.patch && typeof message.patch === 'object' ? message.patch : {};
       const allowed = [
         'filenameTemplate', 'directoryTemplate', 'folderLayout', 'creatorFolders', 'carouselFolders',
-        'saveMetadata', 'zipPackaging', 'validateMedia', 'panelLayout', 'imageQuality', 'imageConvert', 'keepOriginalImages',
+        'saveMetadata', 'zipPackaging', 'validateMedia', 'panelLayout', 'imageQuality', 'imageConvert', 'keepOriginalImages', 'extractAudio',
         'maxConcurrentDownloads', 'skipDownloaded', 'recordHistory', 'showFloatingButton',
         'downloadLocation', 'hideAds'
       ];
@@ -1697,7 +1753,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
           merged.maxConcurrentDownloads = n === 2 || n === 3 ? n : 1;
           continue;
         }
-        const booleanKeys = new Set(['creatorFolders', 'carouselFolders', 'saveMetadata', 'zipPackaging', 'validateMedia', 'keepOriginalImages', 'skipDownloaded', 'recordHistory', 'showFloatingButton', 'hideAds']);
+        const booleanKeys = new Set(['creatorFolders', 'carouselFolders', 'saveMetadata', 'zipPackaging', 'validateMedia', 'keepOriginalImages', 'extractAudio', 'skipDownloaded', 'recordHistory', 'showFloatingButton', 'hideAds']);
         if (booleanKeys.has(key)) {
           if (typeof patch[key] === 'boolean') merged[key] = patch[key];
           continue;
@@ -1733,9 +1789,11 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       const filenameFormat = /image\/png/i.test(dataUrl) ? 'png'
         : /image\/webp/i.test(dataUrl) ? 'webp'
           : /image\/jpe?g/i.test(dataUrl) ? 'jpg'
-            : 'zip';
-      const filename = safeFilename(message.filename || ('instagram.' + filenameFormat), { type: 'image', format: filenameFormat, author: 'instagram', postId: 'file' });
-      if (!/^data:(?:application\/(?:zip|octet-stream|x-zip-compressed)|image\/(?:jpeg|jpg|png|webp));base64,/i.test(dataUrl)) {
+            : /audio\/mp4/i.test(dataUrl) ? 'm4a'
+              : 'zip';
+      const trackedType = filenameFormat === 'm4a' ? 'audio' : (filenameFormat === 'zip' ? 'zip' : 'image');
+      const filename = safeFilename(message.filename || ('instagram.' + filenameFormat), { type: trackedType, format: filenameFormat, author: 'instagram', postId: 'file' });
+      if (!/^data:(?:application\/(?:zip|octet-stream|x-zip-compressed)|image\/(?:jpeg|jpg|png|webp)|audio\/mp4);base64,/i.test(dataUrl)) {
         return { ok: false, errorCode: 'invalid_payload', error: await t('invalidAction') };
       }
       const downloadId = await DownloaderKit.runtime.invoke(EXT.downloads.download, EXT.downloads, [{
@@ -1744,7 +1802,41 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         conflictAction: 'uniquify',
         saveAs: message.saveAs === true
       }]);
-      return { ok: true, downloadId, filename };
+      let taskId = '';
+      if (message.track === true && Number.isInteger(downloadId)) {
+        const task = normalizeTask({
+          id: text(message.taskId, 180) || ('file-' + downloadId),
+          postId: message.postId || message.shortcode || 'file',
+          shortcode: message.shortcode || '',
+          mediaId: message.mediaId || '',
+          index: message.index || 1,
+          type: trackedType,
+          outputVariant: message.outputVariant || filenameFormat,
+          author: message.author || '',
+          title: message.title || filename,
+          pageUrl: message.pageUrl || '',
+          url: 'https://scontent.cdninstagram.com/tracked-file',
+          format: filenameFormat,
+          filename,
+          downloadKey: message.downloadKey || '',
+          scopeKey: message.scopeKey || '',
+          queue: 'current',
+          recordHistory: message.recordHistory !== false,
+          saveMetadata: false,
+          plannedMediaIds: message.plannedMediaIds
+        });
+        task.status = 'downloading';
+        task.downloadId = downloadId;
+        task.launchState = 'bound';
+        task.attemptId = 'save-' + downloadId;
+        task.attemptStartedAt = now();
+        task.progress = 0;
+        if (!state.tasks.some((item) => item.id === task.id)) state.tasks.push(task);
+        taskId = task.id;
+        await save({ tasks: state.tasks });
+        notify('tasks');
+      }
+      return { ok: true, downloadId, filename, taskId };
     }
     if (type === 'INSTAGRAM_DL_OPEN_WORKBENCH') {
       const url = EXT.runtime.getURL('workbench/index.html');
@@ -1762,7 +1854,23 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_HISTORY_EXPORT') {
       const format = message.format === 'csv' ? 'csv' : 'json';
-      const items = (Array.isArray(state.history) ? state.history : []).map((item) => ({
+      const query = text(message.query, 120).toLowerCase();
+      const status = text(message.status, 40);
+      const author = text(message.author, 80).toLowerCase();
+      const mediaType = text(message.mediaType, 20);
+      const from = Number(message.from) || 0;
+      const to = Number(message.to) || 0;
+      const source = (Array.isArray(state.history) ? state.history : []).filter((item) => {
+        if (status && status !== 'all' && item.status !== status) return false;
+        if (author && !String(item.author || '').toLowerCase().includes(author)) return false;
+        if (mediaType && mediaType !== 'all' && String(item.mediaType || item.type || '') !== mediaType) return false;
+        const at = Number(item.time || item.downloadedAt) || 0;
+        if (from && at < from) return false;
+        if (to && at > to) return false;
+        if (!query) return true;
+        return [item.title, item.author, item.filename, item.shortcode, item.postId].join(' ').toLowerCase().includes(query);
+      });
+      const items = source.map((item) => ({
         id: item.id,
         attemptId: item.attemptId || '',
         scopeKey: item.scopeKey || '',
@@ -1784,8 +1892,8 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       if (format === 'csv') {
         const headers = ['id', 'attemptId', 'scopeKey', 'author', 'postId', 'shortcode', 'index', 'mediaType', 'filename', 'status', 'error', 'failureCode', 'time', 'pageUrl', 'width', 'height', 'bytesReceived'];
         const escape = (value) => {
-          let textValue = String(value ?? '');
-          if (/^[=+\-@]/.test(textValue)) textValue = "'" + textValue;
+          let textValue = String(value ?? '').replace(/[\u0000-\u001f]/g, ' ');
+          if (/^[\s]*[=+\-@|]/.test(textValue)) textValue = "'" + textValue;
           if (/[",\n\r]/.test(textValue)) return '"' + textValue.replace(/"/g, '""') + '"';
           return textValue;
         };
@@ -1885,12 +1993,13 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (type === 'INSTAGRAM_DL_DATA_CLEAR') {
       const scope = message.scope;
-      if (!['history', 'tasks', 'all'].includes(scope)) throw new Error(await t('invalidClearScope'));
-      if (scope === 'all') {
-        await clearResourceCache();
-        await downloadIndexReset('').catch(() => {});
-      }
+      if (!['history', 'tasks', 'finished', 'cache', 'index', 'all'].includes(scope)) throw new Error(await t('invalidClearScope'));
+      if (scope === 'cache' || scope === 'all') await clearResourceCache();
+      if (scope === 'index' || scope === 'all') await downloadIndexReset(text(message.scopeKey, 80)).catch(() => {});
       if (scope === 'history' || scope === 'all') state.history = [];
+      if (scope === 'finished') {
+        state.tasks = state.tasks.filter((task) => !FINISHED.has(task.status));
+      }
       if (scope === 'tasks' || scope === 'all') {
         await Promise.all(state.tasks
           .filter((task) => ACTIVE.has(task.status) && Number.isInteger(task.downloadId))
@@ -2033,8 +2142,46 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       requestSchedule();
       return { ok: true, tasks: state.tasks };
     }
+    if (type === 'INSTAGRAM_DL_SHOW_DOWNLOAD') {
+      const id = Number(message.downloadId);
+      if (!Number.isInteger(id)) return { ok: false, errorCode: 'missing' };
+      const item = (await DownloaderKit.runtime.invoke(EXT.downloads.search, EXT.downloads, [{ id }]).catch(() => []))[0];
+      if (!ownedDownload(item)) return { ok: false, errorCode: 'missing' };
+      if (item.exists === false) return { ok: false, errorCode: 'file_missing', error: 'file_missing', filename: item.filename || '' };
+      if (typeof EXT.downloads.show === 'function') {
+        await DownloaderKit.runtime.invoke(EXT.downloads.show, EXT.downloads, [id]);
+      }
+      return { ok: true, filename: item.filename || '', exists: item.exists !== false };
+    }
     if (type === 'INSTAGRAM_DL_QUEUE_BULK') {
       const action = message.action;
+      const ids = Array.isArray(message.ids) ? [...new Set(message.ids.map((id) => text(id, 180)).filter(Boolean))].slice(0, 200) : null;
+      if (ids) {
+        const verb = ['pause', 'resume', 'cancel', 'retry'].includes(action) ? action : '';
+        if (!verb) throw new Error(await t('invalidBulkAction'));
+        const results = [];
+        for (const id of ids) {
+          const task = state.tasks.find((item) => item.id === id);
+          if (!task) {
+            results.push({ id, ok: false, status: 'missing' });
+            continue;
+          }
+          if (!canTransition(task, verb)) {
+            results.push({ id, ok: false, status: 'not_applicable', taskStatus: task.status });
+            continue;
+          }
+          try {
+            await control(state, id, verb);
+            results.push({ id, ok: true, status: 'accepted' });
+          } catch (error) {
+            results.push({ id, ok: false, status: 'failed', error: String(error?.message || error) });
+          }
+        }
+        await save({ tasks: state.tasks });
+        notify();
+        requestSchedule();
+        return { ok: true, results, failedIds: results.filter((item) => !item.ok).map((item) => item.id) };
+      }
       if (!['pause-all', 'resume-all', 'cancel-waiting', 'cancel-all', 'retry-failed', 'clear-completed'].includes(action)) throw new Error(await t('invalidBulkAction'));
       migrateTaskQueues(state.tasks);
       const scope = message.queue === 'creator' || message.queue === 'current' || message.queue === 'video' ? (message.queue === 'video' ? 'current' : message.queue) : '';

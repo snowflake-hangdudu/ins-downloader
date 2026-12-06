@@ -26,6 +26,7 @@
     zipPackaging: false,
     imageConvert: 'original',
     keepOriginalImages: true,
+    extractAudio: false,
     validateMedia: false
   };
   if (document.getElementById('instagram-dl-root')) return;
@@ -43,6 +44,7 @@
   let creatorPrepareToken = 0;
   const creatorCategories = new Map();
   let creatorScan = { id: '', state: 'idle', stopRequested: false };
+  let zipRun = { cancel: false };
   let creatorFilter = { type: 'all', download: 'all', resolve: 'all', query: '', sort: 'time-desc', timeFrom: '', timeTo: '' };
   let creatorSearchTimer = 0;
   let creatorCompletedCache = { at: 0, keys: new Set() };
@@ -62,6 +64,7 @@
     return 'scan-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
   }
   function stopCreatorSession() {
+    zipRun.cancel = true;
     creatorScan.stopRequested = true;
     if (['discovering', 'resolving', 'stopping'].includes(creatorScan.state)) creatorScan.state = 'stopping';
     creatorPrepareToken += 1;
@@ -1063,25 +1066,38 @@
       setStatus(t('zipTooMany') || 'ZIP supports at most 100 files; split the selection.', 'warn');
       return { added: 0 };
     }
-    setStatus(t('zipBuilding') || 'Building ZIP…', 'info');
+    zipRun.cancel = false;
+    setStatus((t('zipBuilding') || 'Building ZIP…') + ' · ~9MiB', 'info');
     const files = [];
+    const missing = [];
     let failed = 0;
+    let used = 0;
+    const zipBudget = Math.floor((12 * 1024 * 1024 - 64) * 3 / 4);
     for (const media of items) {
+      if (zipRun.cancel) break;
       const resource = pickResource(media);
-      if (!resource?.url) { failed += 1; continue; }
+      if (!resource?.url) { failed += 1; missing.push(media.id || media.index || ''); continue; }
       try {
         const response = await fetch(resource.url, { credentials: 'include', cache: 'no-store' });
-        if (!response.ok) { failed += 1; continue; }
+        if (!response.ok) { failed += 1; missing.push(media.id || media.index || ''); continue; }
         const buffer = await response.arrayBuffer();
-        if (buffer.byteLength > 200 * 1024 * 1024) {
-          setStatus(t('zipTooLarge') || 'ZIP exceeds size limit; use ordinary download.', 'warn');
-          return { added: 0 };
+        if (used + buffer.byteLength > zipBudget) {
+          setStatus(t('zipTooLarge') || 'ZIP exceeds the about 9MiB local limit. Nothing was saved.', 'warn');
+          return { added: 0, failed: failed + 1, missing };
         }
+        used += buffer.byteLength;
         const name = await taskFilename(post, media, resource);
-        files.push({ name: name.replace(/^.*\//, ''), data: buffer });
+        const leaf = name.replace(/^.*\//, '');
+        const unique = files.some((file) => file.name === leaf) ? (files.length + 1 + '-' + leaf) : leaf;
+        files.push({ name: unique, data: buffer });
       } catch (_) {
         failed += 1;
+        missing.push(media.id || media.index || '');
       }
+    }
+    if (zipRun.cancel) {
+      setStatus(t('wbBatchStopped') || 'ZIP cancelled. No archive was saved.', 'warn');
+      return { added: 0, failed, missing };
     }
     if (!files.length) {
       setStatus(t('noResource'), 'warn');
@@ -1113,7 +1129,18 @@
       const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
         dataUrl,
         filename,
-        saveAs: prefs.downloadLocation === 'ask'
+        saveAs: prefs.downloadLocation === 'ask',
+        track: true,
+        type: 'zip',
+        outputVariant: 'zip',
+        shortcode: post.shortcode || '',
+        postId: post.id || post.shortcode || '',
+        author: post.author?.username || '',
+        title: post.title || post.shortcode || 'instagram',
+        pageUrl: post.pageUrl || location.href,
+        scopeKey: activeScopeKey || '',
+        downloadKey: (post.shortcode || post.id || 'zip') + ':zip',
+        recordHistory: prefs.recordHistory !== false
       });
       if (!saved?.ok) throw new Error(saved?.error || t('zipFailed') || 'ZIP failed');
       setStatus((t('zipReady') || 'ZIP ready') + ' · ' + files.length, 'info');
@@ -1132,11 +1159,18 @@
     if (!/^image\//i.test(blob.type) && blob.size < 32) throw new Error('not an image');
     const bitmap = await createImageBitmap(blob);
     try {
+      if (bitmap.width * bitmap.height > 16000000 || bitmap.width > 8192 || bitmap.height > 8192) {
+        throw new Error('image too large');
+      }
       const canvas = document.createElement('canvas');
       canvas.width = bitmap.width;
       canvas.height = bitmap.height;
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('canvas unavailable');
+      if (format === 'jpeg') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, bitmap.width, bitmap.height);
+      }
       ctx.drawImage(bitmap, 0, 0);
       const out = await new Promise((resolve, reject) => {
         canvas.toBlob((result) => result ? resolve(result) : reject(new Error('encode failed')), mime, 0.92);
@@ -1151,6 +1185,55 @@
       return { dataUrl, width: bitmap.width, height: bitmap.height };
     } finally {
       bitmap.close?.();
+    }
+  }
+
+  async function maybeExtractAudio(post, media, resource) {
+    if (prefs.extractAudio !== true || media?.type !== 'video' || !resource?.url) return;
+    if (!DownloaderKit.mp4Audio?.extractAudioM4a) {
+      setStatus(t('audioExtractFailed') || 'Audio extract is unavailable in this build.', 'warn');
+      return;
+    }
+    try {
+      const response = await fetch(resource.url, { credentials: 'include', cache: 'no-store' });
+      if (!response.ok) throw new Error('fetch ' + response.status);
+      const buffer = await response.arrayBuffer();
+      const extracted = DownloaderKit.mp4Audio.extractAudioM4a(buffer);
+      if (!extracted?.ok) {
+        const reason = extracted?.errorCode === 'no_audio'
+          ? (t('audioNoTrack') || 'No audio track')
+          : (extracted?.errorCode || 'unsupported');
+        setStatus((t('audioExtractFailed') || 'Audio extract failed') + ': ' + reason, 'warn');
+        return;
+      }
+      let binary = '';
+      const bytes = extracted.bytes;
+      for (let offset = 0; offset < bytes.length; offset += 0x2000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x2000));
+      }
+      const dataUrl = 'data:audio/mp4;base64,' + btoa(binary);
+      if (dataUrl.length > 12 * 1024 * 1024) throw new Error('too large');
+      const leaf = String(await taskFilename(post, media, resource) || 'audio.mp4').replace(/^.*\//, '').replace(/\.[a-z0-9]{1,8}$/i, '') + '.m4a';
+      const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
+        dataUrl,
+        filename: Model.folderPrefix(prefs, post) + leaf,
+        saveAs: prefs.downloadLocation === 'ask',
+        track: true,
+        outputVariant: 'm4a',
+        shortcode: post.shortcode || '',
+        postId: post.id || post.shortcode || '',
+        mediaId: media.id || '',
+        author: post.author?.username || '',
+        title: post.title || '',
+        pageUrl: post.pageUrl || location.href,
+        scopeKey: activeScopeKey || '',
+        downloadKey: downloadKey(post, media) + ':m4a',
+        recordHistory: prefs.recordHistory !== false
+      });
+      if (!saved?.ok) throw new Error(saved?.error || 'save failed');
+      setStatus(t('audioExtracted') || 'Audio saved as M4A. The video file is unchanged.', 'info');
+    } catch (error) {
+      setStatus((t('audioExtractFailed') || 'Audio extract failed') + ' ' + (error?.message || ''), 'warn');
     }
   }
 
@@ -1172,6 +1255,7 @@
     for (const media of items) {
       const resource = pickResource(media);
       if (!resource?.url) continue;
+      if (media.type === 'video') await maybeExtractAudio(post, media, resource);
       if (convert && media.type !== 'video' && media.type !== 'cover') {
         try {
           const image = await convertImageResource(resource.url, convert);
@@ -1179,7 +1263,20 @@
           const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
             dataUrl: image.dataUrl,
             filename: Model.folderPrefix(prefs, post) + filename.replace(/^.*\//, ''),
-            saveAs: prefs.downloadLocation === 'ask'
+            saveAs: prefs.downloadLocation === 'ask',
+            track: true,
+            outputVariant: convert,
+            shortcode: post.shortcode || '',
+            postId: post.id || post.shortcode || '',
+            mediaId: media.id || '',
+            index: media.index || 1,
+            author: post.author?.username || '',
+            title: post.title || '',
+            pageUrl: post.pageUrl || location.href,
+            scopeKey: opts.scopeKey || activeScopeKey || '',
+            downloadKey: downloadKey(post, media) + ':' + convert,
+            recordHistory: prefs.recordHistory !== false,
+            plannedMediaIds: items.map((item) => String(item.id || '')).filter(Boolean)
           });
           if (!saved?.ok) throw new Error(saved?.error || 'convert failed');
           converted += 1;
@@ -1219,6 +1316,8 @@
           height: resource.backupHeights?.[i] || 0
         })),
         downloadKey: key,
+        outputVariant: 'original',
+        plannedMediaIds: items.map((item) => String(item.id || '')).filter(Boolean),
         scopeKey: opts.scopeKey || (opts.queue === 'creator' ? creatorScopeKey() : (activeScopeKey || 'legacy')),
         batchId: opts.batchId || '',
         clientRequestId: opts.clientRequestId || '',
@@ -1341,6 +1440,20 @@
       button(currentBody, t('profileBatch'), 'ig-dl-btn', () => { activeMode = 'creator'; syncTabs(); renderView(); });
       return;
     }
+    const loadedStories = Array.isArray(snapshot.stories) ? snapshot.stories : [];
+    if ((snapshot.kind === 'story' || snapshot.kind === 'highlight') && loadedStories.length && !post?.media?.length) {
+      node(currentBody, 'p', 'ig-dl-video-title', snapshot.kind === 'highlight' ? (t('pageTypeHighlight') || 'Highlight') : (t('pageTypeStory') || 'Story'));
+      node(currentBody, 'p', 'ig-empty-inline', snapshot.reason === 'needsSelection'
+        ? (t('highlightPickItem') || 'Select the visible highlight item. The group id is not a media file.')
+        : (t('noCurrentPost') || 'No confirmed item on this page.'));
+      loadedStories.forEach((item, index) => {
+        const row = node(currentBody, 'article', 'ig-creator-item');
+        node(row, 'span', 'ig-muted', String(index + 1));
+        node(row, 'span', '', item.title || item.author?.username || (snapshot.kind === 'highlight' ? 'Highlight' : 'Story'));
+        button(row, t('downloadSelected'), 'ig-mini-button', () => enqueueMedia(item, item.media || []));
+      });
+      return;
+    }
     if (!post?.media?.length) {
       const path = location.pathname;
       const key = path === '/' ? 'pageHome' : path.startsWith('/direct') ? 'pageMessages'
@@ -1443,8 +1556,7 @@
       download.disabled = selectedMedia.size === 0;
     }
 
-    const loadedStories = Array.isArray(snapshot.stories) ? snapshot.stories : [];
-    if (snapshot.kind === 'story' && loadedStories.length > 1) {
+    if ((snapshot.kind === 'story' || snapshot.kind === 'highlight') && loadedStories.length > 1) {
       node(currentBody, 'p', 'ig-muted', t('loadedStories') + ' · ' + loadedStories.length);
       loadedStories.forEach((item, index) => {
         const row = node(currentBody, 'article', 'ig-creator-item');
@@ -2694,6 +2806,23 @@
       }
     });
 
+    const audioRow = node(root, 'label', 'ig-dl-ad-setting');
+    const audioToggle = node(audioRow, 'input', '');
+    audioToggle.type = 'checkbox';
+    audioToggle.checked = prefs.extractAudio === true;
+    const audioText = node(audioRow, 'span', 'ig-dl-ad-setting-text');
+    node(audioText, 'strong', 'ig-dl-ad-setting-title', t('extractAudio') || 'Extract audio');
+    node(audioText, 'span', 'ig-dl-ad-setting-hint', t('extractAudioHint') || 'Local M4A from an AAC audio track. Keeps the video. No track or unsupported layout is reported and skipped.');
+    audioToggle.addEventListener('change', async () => {
+      try {
+        await savePrefs({ extractAudio: audioToggle.checked });
+        status.textContent = t('saved');
+      } catch (err) {
+        audioToggle.checked = prefs.extractAudio === true;
+        status.textContent = err?.message || t('themeSaveFailed');
+      }
+    });
+
     const adSetting = node(root, 'label', 'ig-dl-ad-setting');
     const adToggle = node(adSetting, 'input', '');
     adToggle.type = 'checkbox';
@@ -3086,8 +3215,10 @@
       const resolvedPost = event.data.post;
       if (!resolvedPost) return;
       const currentRoute = Model.routeFromUrl(location.href);
-      const currentProfile = snapshot.kind === 'profile' &&
-        resolvedPost.author?.username?.toLowerCase() === String(creatorKey).toLowerCase();
+      const collectionPage = snapshot.kind === 'profile' && (snapshot.category === 'saved' || snapshot.category === 'tagged');
+      const currentProfile = snapshot.kind === 'profile' && (collectionPage
+        ? creatorPosts.has(resolvedPost.shortcode)
+        : resolvedPost.author?.username?.toLowerCase() === String(creatorKey).toLowerCase());
       if (currentProfile && resolvedPost.shortcode && creatorPosts.has(resolvedPost.shortcode)) cacheResolved(resolvedPost);
       if (viewedPost?.shortcode && resolvedPost.shortcode === viewedPost.shortcode) {
         const resolved = { ...resolvedPost, views: resolvedPost.views ?? viewedPost.views, likes: resolvedPost.likes ?? viewedPost.likes, comments: resolvedPost.comments ?? viewedPost.comments };

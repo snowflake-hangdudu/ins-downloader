@@ -25,6 +25,7 @@
     saveMetadata: false,
     imageConvert: 'original',
     keepOriginalImages: true,
+    extractAudio: false,
     zipPackaging: false,
     validateMedia: false
   };
@@ -80,7 +81,22 @@
       wbExportSettings: '导出设置 JSON',
       wbImportSettings: '导入设置 JSON',
       wbDirectoryPreview: '预览',
-      wbGroupItems: '{key} · {count} 项'
+      wbGroupItems: '{key} · {count} 项',
+      wbDetails: '详情',
+      wbShowFile: '显示文件',
+      wbFileMissing: '磁盘上找不到这个文件',
+      wbSourceAll: '全部来源',
+      wbTypeAll: '全部类型',
+      wbClearHistory: '只清历史记录',
+      wbClearFinished: '只清终态任务',
+      wbClearCache: '清资源缓存',
+      wbClearIndex: '重置去重索引',
+      wbClearAll: '清全部本地数据',
+      wbImportPreview: '将写入这些字段：{keys}',
+      wbUnsupportedLink: '暂不支持',
+      wbBatchLimit: '单次最多 100 条链接',
+      extractAudio: '提取音轨',
+      audioExtractNote: '只从已下载的 MP4 中本地拆出 AAC 音轨并保存为 M4A，同时保留视频。没有音轨或不支持的结构会提示失败。'
     },
     en: {
       wbNavOverview: 'Overview',
@@ -132,7 +148,22 @@
       wbExportSettings: 'Export settings JSON',
       wbImportSettings: 'Import settings JSON',
       wbDirectoryPreview: 'Preview',
-      wbGroupItems: '{key} · {count} items'
+      wbGroupItems: '{key} · {count} items',
+      wbDetails: 'Details',
+      wbShowFile: 'Show file',
+      wbFileMissing: 'That file is not on disk',
+      wbSourceAll: 'All sources',
+      wbTypeAll: 'All types',
+      wbClearHistory: 'Clear history only',
+      wbClearFinished: 'Clear finished tasks',
+      wbClearCache: 'Clear resource cache',
+      wbClearIndex: 'Reset dedupe index',
+      wbClearAll: 'Clear all local data',
+      wbImportPreview: 'These fields will be written: {keys}',
+      wbUnsupportedLink: 'Not supported',
+      wbBatchLimit: 'At most 100 links per batch',
+      extractAudio: 'Extract audio',
+      audioExtractNote: 'Locally remux an AAC track from a video you can already save, write a real M4A, and keep the video. Missing or unsupported audio is reported.'
     }
   };
 
@@ -145,11 +176,19 @@
     history: [],
     creators: [],
     taskFilter: 'all',
+    taskSource: 'all',
+    taskType: 'all',
     taskQuery: '',
     taskPage: 1,
+    detailTaskId: '',
     selectedTaskIds: {},
     historyQuery: '',
+    historyAuthor: '',
+    historyStatus: 'all',
+    historyType: 'all',
     historyPage: 1,
+    creatorQuery: '',
+    batchJob: 0,
     historyGroupBy: false,
     settings: { ...DEFAULT_SETTINGS },
     batchItems: [],
@@ -450,7 +489,23 @@
     const activeTasks = state.tasks
       .filter((task) => ['downloading', 'resolving', 'waiting', 'paused'].includes(task.status))
       .slice(0, 5);
-    if (!activeTasks.length) taskList.appendChild(emptyNode(t('noTasks')));
+    if (!activeTasks.length) {
+      taskList.appendChild(emptyNode(t('noTasks')));
+      const links = document.createElement('p');
+      links.className = 'wb-meta';
+      const batch = document.createElement('a');
+      batch.className = 'wb-text-link';
+      batch.href = '#/batch';
+      batch.textContent = t('wbNavBatch');
+      const ig = document.createElement('a');
+      ig.className = 'wb-text-link';
+      ig.href = 'https://www.instagram.com/';
+      ig.target = '_blank';
+      ig.rel = 'noopener';
+      ig.textContent = t('openInstagram') || 'Instagram';
+      links.append(batch, document.createTextNode(' · '), ig);
+      taskList.appendChild(links);
+    }
     else activeTasks.forEach((task) => {
       const { row } = rowCard(task);
       row.classList.add('wb-row-clickable');
@@ -490,6 +545,8 @@
       if (state.taskFilter !== 'all' && task.status !== state.taskFilter) {
         if (!(state.taskFilter === 'downloading' && task.status === 'resolving')) return false;
       }
+      if (state.taskSource !== 'all' && (task.queue || 'current') !== state.taskSource) return false;
+      if (state.taskType !== 'all' && (task.mediaType || task.type || '') !== state.taskType) return false;
       if (!q) return true;
       const hay = [task.title, task.author, task.filename, task.shortcode, task.id].join(' ').toLowerCase();
       return hay.includes(q);
@@ -553,6 +610,38 @@
         renderTasks();
       });
       row.insertBefore(check, main);
+      const details = document.createElement('button');
+      details.type = 'button';
+      details.className = 'wb-btn';
+      details.textContent = t('wbDetails');
+      details.addEventListener('click', () => {
+        state.detailTaskId = state.detailTaskId === task.id ? '' : task.id;
+        renderTasks();
+      });
+      actions.appendChild(details);
+      if (state.detailTaskId === task.id) {
+        const info = document.createElement('p');
+        info.className = 'wb-meta';
+        info.textContent = [
+          task.scopeKey, task.shortcode, task.mediaId, task.outputVariant,
+          task.actualFilename || task.filename, task.failureKind || task.error, task.downloadId ? ('#' + task.downloadId) : ''
+        ].filter(Boolean).join(' · ');
+        main.appendChild(info);
+      }
+      if (task.downloadId) {
+        const show = document.createElement('button');
+        show.type = 'button';
+        show.className = 'wb-btn';
+        show.textContent = t('wbShowFile');
+        show.addEventListener('click', async () => {
+          try {
+            await send('INSTAGRAM_DL_SHOW_DOWNLOAD', { downloadId: task.downloadId });
+          } catch (error) {
+            alert(String(error.message || '').includes('file_missing') ? t('wbFileMissing') : (error.message || t('actionFailed')));
+          }
+        });
+        actions.appendChild(show);
+      }
       if (task.pageUrl) {
         const open = document.createElement('a');
         open.className = 'wb-btn';
@@ -590,9 +679,13 @@
 
   function filteredHistory() {
     const q = state.historyQuery.trim().toLowerCase();
-    if (!q) return state.history;
+    const author = state.historyAuthor.trim().toLowerCase();
     return state.history.filter((item) => {
-      const hay = [item.title, item.author, item.filename, item.shortcode, item.videoId, item.id].join(' ').toLowerCase();
+      if (state.historyStatus !== 'all' && item.status !== state.historyStatus) return false;
+      if (state.historyType !== 'all' && (item.mediaType || item.type || '') !== state.historyType) return false;
+      if (author && !String(item.author || '').toLowerCase().includes(author)) return false;
+      if (!q) return true;
+      const hay = [item.title, item.author, item.filename, item.shortcode, item.videoId, item.id, item.scopeKey].join(' ').toLowerCase();
       return hay.includes(q);
     });
   }
@@ -627,9 +720,9 @@
       }).catch(() => ({ ok: false }));
       const post = resolved?.post;
       if (!resolved?.ok || !post?.media?.length) throw new Error(t('actionFailed'));
-      const media = post.media.find((entry) => String(entry.id || '') === String(base.mediaId || ''))
-        || post.media[(Number(base.index) || 1) - 1]
-        || post.media[0];
+      const media = (base.mediaId
+        ? post.media.find((entry) => String(entry.id || '') === String(base.mediaId))
+        : post.media.find((entry) => Number(entry.index) === (Number(base.index) || 1))) || null;
       const resource = pickMediaUrl(media, media?.type === 'video' || base.type === 'video');
       if (!resource?.url) throw new Error(t('actionFailed'));
       base.url = resource.url;
@@ -644,7 +737,8 @@
       base.mediaType = media.type === 'video' ? 'video' : 'image';
       base.type = base.mediaType;
       base.format = media.type === 'video' ? 'mp4' : (base.format || 'jpg');
-      base.backupUrls = [...(media.videoCandidates || []), ...(media.imageCandidates || [])]
+      const sameType = media.type === 'video' ? (media.videoCandidates || []) : (media.imageCandidates || []);
+      base.backupUrls = sameType
         .map((candidate) => candidate.url)
         .filter((url) => url && url !== base.url)
         .slice(0, 8);
@@ -654,7 +748,7 @@
   }
 
   function historyGroupKey(item) {
-    return String(item.shortcode || item.postId || item.videoId || item.id || 'unknown');
+    return [item.scopeKey || 'unknown', item.shortcode || item.postId || item.videoId || item.id || 'unknown'].join(' · ');
   }
 
   function renderHistory() {
@@ -893,7 +987,8 @@
       row.className = 'wb-row wb-check-row';
       const check = document.createElement('input');
       check.type = 'checkbox';
-      check.checked = item.selected !== false;
+      check.checked = item.selected !== false && item.supported !== false;
+      check.disabled = item.supported === false;
       check.addEventListener('change', () => { item.selected = check.checked; });
       const main = document.createElement('div');
       main.className = 'wb-row-main';
@@ -902,7 +997,7 @@
       title.textContent = item.title || item.shortcode || item.url;
       const sub = document.createElement('p');
       sub.className = 'wb-row-sub';
-      sub.textContent = [item.kind, item.url].filter(Boolean).join(' · ');
+      sub.textContent = [item.supported === false ? t('wbUnsupportedLink') : '', item.kind, item.url].filter(Boolean).join(' · ');
       main.append(title, sub);
       row.append(check, main);
       list.appendChild(row);
@@ -920,7 +1015,7 @@
     return imageHit || null;
   }
 
-  async function resolveAndQueueItem(item) {
+  async function resolveAndQueueItem(item, job) {
     if (item.kind === 'profile' || item.kind === 'story') {
       return { status: 'skipped' };
     }
@@ -969,6 +1064,7 @@
       });
     });
     if (!tasks.length) return { status: 'failed' };
+    if (job != null && (state.batchStop || state.batchJob !== job)) return { status: 'cancelled' };
     const result = await send('INSTAGRAM_DL_QUEUE_ADD', { tasks });
     return {
       status: result.added ? 'added' : (result.duplicateCount ? 'skipped' : 'failed'),
@@ -1165,7 +1261,8 @@
       dirField.append(dirSpan, dirInput);
       const mediaNote = document.createElement('p');
       mediaNote.className = 'wb-meta';
-      mediaNote.textContent = t('imageConvertNote') || 'Image convert uses local canvas (JPEG/PNG/WebP) and keeps the original by default. Audio extract is not available in this build.';
+      mediaNote.textContent = t('audioExtractNote');
+      switchRow(form, t('extractAudio'), prefs.extractAudio === true, (checked) => saveSettings({ extractAudio: checked }));
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
       saveBtn.className = 'wb-btn wb-btn-primary';
@@ -1237,7 +1334,13 @@
             ? (parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : parsed)
             : null;
           if (!patch) throw new Error(t('actionFailed'));
-          await saveSettings(patch);
+          const allowed = Object.keys(DEFAULT_SETTINGS);
+          const keys = Object.keys(patch).filter((key) => allowed.includes(key) && key !== 'revision' && key !== 'version');
+          const skipped = Object.keys(patch).filter((key) => !allowed.includes(key) && key !== 'revision' && key !== 'version');
+          const next = {};
+          keys.forEach((key) => { next[key] = patch[key]; });
+          if (!confirm(t('wbImportPreview', { keys: keys.join(', ') || '-' }) + (skipped.length ? '\n' + skipped.join(', ') : ''))) return;
+          await saveSettings(next);
           renderSettings();
         } catch (error) {
           alert(error.message || t('actionFailed'));
@@ -1252,10 +1355,27 @@
         await send('INSTAGRAM_DL_HISTORY_CLEAR');
         await refreshData();
       });
+      const clearFinished = document.createElement('button');
+      clearFinished.type = 'button';
+      clearFinished.className = 'wb-btn';
+      clearFinished.textContent = t('wbClearFinished');
+      clearFinished.addEventListener('click', async () => {
+        if (!confirm(t('wbClearFinished'))) return;
+        await send('INSTAGRAM_DL_DATA_CLEAR', { scope: 'finished' });
+        await refreshData();
+      });
+      const clearCache = document.createElement('button');
+      clearCache.type = 'button';
+      clearCache.className = 'wb-btn wb-btn-danger';
+      clearCache.textContent = t('wbClearCache');
+      clearCache.addEventListener('click', async () => {
+        if (!confirm(t('wbClearCache'))) return;
+        await send('INSTAGRAM_DL_DATA_CLEAR', { scope: 'cache' });
+      });
       const clearAll = document.createElement('button');
       clearAll.type = 'button';
       clearAll.className = 'wb-btn wb-btn-danger';
-      clearAll.textContent = t('wbSettingsData') + ' · Clear';
+      clearAll.textContent = t('wbClearAll');
       clearAll.addEventListener('click', async () => {
         if (!confirm(t('wbClearDataConfirm'))) return;
         await send('INSTAGRAM_DL_DATA_CLEAR', { scope: 'all' });
@@ -1269,7 +1389,9 @@
         if (!confirm(t('resetDownloadIndexConfirm') || 'Reset completed-media index? History files stay.')) return;
         await send('INSTAGRAM_DL_INDEX_RESET', { confirm: true });
       });
-      form.append(exportSettings, importSettings, importInput, clearHistory, clearAll, resetIndex);
+      clearHistory.textContent = t('wbClearHistory');
+      resetIndex.textContent = t('wbClearIndex');
+      form.append(exportSettings, importSettings, importInput, clearHistory, clearFinished, clearCache, resetIndex, clearAll);
     }
 
     if (state.settingsSection === 'about') {
@@ -1338,37 +1460,31 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  function exportHistory(format) {
-    const items = filteredHistory();
-    if (!items.length) {
-      alert(t('wbNoExport'));
-      return;
+  async function exportHistory(format) {
+    try {
+      const result = await send('INSTAGRAM_DL_HISTORY_EXPORT', {
+        format,
+        query: state.historyQuery,
+        author: state.historyAuthor,
+        status: state.historyStatus,
+        mediaType: state.historyType
+      });
+      const count = Number(result.count) || 0;
+      if (!count) {
+        alert(t('wbNoExport'));
+        return;
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      if (format === 'json') {
+        downloadBlob('instagram-history-' + stamp + '.json', new Blob([JSON.stringify({ version: 1, count, items: result.items || [] }, null, 2)], { type: 'application/json' }));
+      } else {
+        downloadBlob('instagram-history-' + stamp + '.csv', new Blob([result.csv || ''], { type: 'text/csv;charset=utf-8' }));
+      }
+      const summary = $('history-summary');
+      if (summary) summary.textContent = (summary.textContent || '') + ' · ' + count;
+    } catch (error) {
+      alert(error.message || t('actionFailed'));
     }
-    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-    const sanitized = items.map((item) => ({
-      id: item.id || '',
-      attemptId: item.attemptId || '',
-      status: item.status || '',
-      title: item.title || '',
-      author: item.author || '',
-      shortcode: item.shortcode || item.postId || '',
-      index: item.index || 1,
-      mediaType: item.mediaType || item.type || '',
-      filename: item.filename || '',
-      pageUrl: String(item.pageUrl || '').replace(/[?#].*$/, ''),
-      time: item.time || item.downloadedAt || 0,
-      error: item.error || '',
-      failureCode: item.failureCode || '',
-      width: item.width || 0,
-      height: item.height || 0
-    }));
-    if (format === 'json') {
-      downloadBlob('instagram-history-' + stamp + '.json', new Blob([JSON.stringify(sanitized, null, 2)], { type: 'application/json' }));
-      return;
-    }
-    const headers = Object.keys(sanitized[0]);
-    const lines = [headers.join(',')].concat(sanitized.map((item) => headers.map((key) => csvEscape(item[key])).join(',')));
-    downloadBlob('instagram-history-' + stamp + '.csv', new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' }));
   }
 
   function creatorsFromSources(storedCreators, history) {
@@ -1378,23 +1494,6 @@
       if (!username) return;
       favoriteMap.set(username.toLowerCase(), item.favorite === true);
     });
-    if (Array.isArray(storedCreators) && storedCreators.length) {
-      return storedCreators.map((item) => {
-        const username = item.username || item.author || '';
-        return {
-          username,
-          displayName: item.displayName || item.name || '',
-          profileUrl: item.profileUrl || (username ? 'https://www.instagram.com/' + username + '/' : ''),
-          postCount: item.postCount,
-          updatedAt: item.updatedAt || item.savedAt || 0,
-          favorite: item.favorite === true || favoriteMap.get(String(username).toLowerCase()) === true
-        };
-      }).filter((item) => item.username || item.displayName)
-        .sort((a, b) => {
-          if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
-          return (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0);
-        });
-    }
     const map = new Map();
     (history || []).forEach((item) => {
       const username = String(item.author || '').replace(/^@/, '').trim();
@@ -1411,6 +1510,23 @@
       prev.updatedAt = Math.max(prev.updatedAt, Number(item.time || item.downloadedAt) || 0);
       prev.favorite = prev.favorite || favoriteMap.get(username.toLowerCase()) === true;
       map.set(username.toLowerCase(), prev);
+    });
+    (Array.isArray(storedCreators) ? storedCreators : []).forEach((item) => {
+      const username = String(item.username || item.author || '').replace(/^@/, '').trim();
+      if (!username) return;
+      const key = username.toLowerCase();
+      const prev = map.get(key) || {
+        username,
+        displayName: item.displayName || username,
+        profileUrl: item.profileUrl || ('https://www.instagram.com/' + username + '/'),
+        postCount: 0,
+        updatedAt: 0,
+        favorite: item.favorite === true
+      };
+      prev.displayName = item.displayName || prev.displayName;
+      prev.favorite = item.favorite === true || prev.favorite === true;
+      prev.updatedAt = Math.max(prev.updatedAt, Number(item.updatedAt || item.savedAt) || 0);
+      map.set(key, prev);
     });
     return [...map.values()].sort((a, b) => {
       if (!!a.favorite !== !!b.favorite) return a.favorite ? -1 : 1;
@@ -1430,10 +1546,14 @@
       state.settings = { ...DEFAULT_SETTINGS, ...(stored?.[SETTINGS_KEY] || {}) };
       state.creators = creatorsFromSources(stored?.[CREATORS_KEY], state.history);
       state.loadError = '';
+      state.dataState = state.tasks.length || state.history.length ? 'ready' : 'empty';
     } catch (error) {
       state.loadError = error?.message || t('actionFailed');
+      state.dataState = state.tasks.length || state.history.length ? 'stale' : 'error';
     }
-    render();
+    const editingSettings = state.route === 'settings' && document.activeElement
+      && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+    if (!editingSettings) render();
     if (state.loadError) {
       const bar = document.querySelector('.wb-main');
       let note = document.getElementById('wb-load-error');
@@ -1497,6 +1617,44 @@
       state.historyPage = 1;
       renderHistory();
     });
+    const fillSelect = (id, options, current, onChange) => {
+      const el = $(id);
+      if (!el || el.dataset.ready === '1') return;
+      options.forEach(([value, label]) => {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        el.appendChild(opt);
+      });
+      el.dataset.ready = '1';
+      el.value = current;
+      el.addEventListener('change', () => onChange(el.value));
+    };
+    fillSelect('task-source', [['all', t('wbSourceAll')], ['current', 'current'], ['creator', 'creator']], state.taskSource, (value) => {
+      state.taskSource = value;
+      state.taskPage = 1;
+      renderTasks();
+    });
+    fillSelect('task-type', [['all', t('wbTypeAll')], ['video', 'video'], ['image', 'image'], ['audio', 'audio'], ['zip', 'zip']], state.taskType, (value) => {
+      state.taskType = value;
+      state.taskPage = 1;
+      renderTasks();
+    });
+    fillSelect('history-status', [['all', t('statusAll') || 'All'], ['completed', t('statusCompleted') || 'Completed'], ['failed', t('statusFailed') || 'Failed']], state.historyStatus, (value) => {
+      state.historyStatus = value;
+      state.historyPage = 1;
+      renderHistory();
+    });
+    fillSelect('history-type', [['all', t('wbTypeAll')], ['video', 'video'], ['image', 'image'], ['audio', 'audio'], ['zip', 'zip']], state.historyType, (value) => {
+      state.historyType = value;
+      state.historyPage = 1;
+      renderHistory();
+    });
+    $('history-author')?.addEventListener('input', (event) => {
+      state.historyAuthor = event.target.value || '';
+      state.historyPage = 1;
+      renderHistory();
+    });
     $('history-group-toggle')?.addEventListener('change', (event) => {
       state.historyGroupBy = !!event.target.checked;
       state.historyPage = 1;
@@ -1525,11 +1683,10 @@
       if (!ids.length) return;
       btn.disabled = true;
       try {
-        // QUEUE_BULK has no ids filter — loop QUEUE_CONTROL per selected id.
-        for (const id of ids) {
-          await send('INSTAGRAM_DL_QUEUE_CONTROL', { id, action }).catch(() => null);
-        }
+        const result = await send('INSTAGRAM_DL_QUEUE_BULK', { action, ids: ids.slice(0, 200) });
+        const failed = new Set(result.failedIds || []);
         state.selectedTaskIds = {};
+        failed.forEach((id) => { state.selectedTaskIds[id] = true; });
         await refreshData();
       } catch (error) {
         alert(error.message || t('actionFailed'));
@@ -1565,17 +1722,20 @@
       const parsed = [];
       const seen = new Set();
       let invalid = 0;
-      lines.forEach((line) => {
+      lines.slice(0, 100).forEach((line) => {
         const item = parseInstagramUrl(line);
         if (!item) { invalid += 1; return; }
         if (seen.has(item.url)) return;
         seen.add(item.url);
+        item.supported = item.kind === 'p' || item.kind === 'reel';
+        item.selected = item.supported;
         parsed.push(item);
       });
+      const truncated = lines.length > 100;
       state.batchItems = parsed;
       $('batch-status').textContent = invalid && !parsed.length
         ? t('wbInvalidUrl')
-        : t('wbParsedCount', { count: parsed.length }) + (invalid ? ' · invalid ' + invalid : '');
+        : t('wbParsedCount', { count: parsed.length }) + (invalid ? ' · invalid ' + invalid : '') + (truncated ? ' · ' + t('wbBatchLimit') : '');
       renderBatch();
     });
 
@@ -1602,8 +1762,11 @@
       const stopBtn = $('btn-batch-stop');
       btn.disabled = true;
       if (stopBtn) stopBtn.hidden = false;
+      state.batchJob += 1;
+      const job = state.batchJob;
       state.batchStop = false;
       state.batchFailedUrls = [];
+      state.batchUnprocessed = [];
       let added = 0;
       let failed = 0;
       let skipped = 0;
@@ -1617,12 +1780,13 @@
         $('batch-status').textContent = t('wbResolveProgress', { current: i + 1, total: selected.length });
         let result = { status: 'failed' };
         try {
-          result = await resolveAndQueueItem(selected[i]);
+          result = await resolveAndQueueItem(selected[i], job);
         } catch (error) {
           result = { status: 'failed', error: error?.message || '' };
         }
-        if (state.batchStop) {
+        if (state.batchStop || state.batchJob !== job) {
           stopped = true;
+          state.batchUnprocessed = selected.slice(i).map((item) => item.url).filter(Boolean);
           if (result.status === 'added') added += result.added || 1;
           break;
         }

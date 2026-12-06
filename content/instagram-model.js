@@ -677,29 +677,31 @@
       };
     }
     if (route.kind === 'highlight') {
-      // Never stamp the route highlightId onto unrelated stories (group vs item IDs differ).
-      const matched = stories.filter((item) => {
-        if (!route.highlightId) return false;
-        if (item.highlightId && String(item.highlightId) !== String(route.highlightId)) return false;
-        return storyIdentityMatch(item, route.highlightId)
-          || String(item.highlightId || '') === String(route.highlightId);
-      }).map((item) => ({ ...item, kind: 'highlight', highlightId: item.highlightId || route.highlightId || '' }));
-      if (route.highlightId) {
-        const exact = matched.find((item) => storyIdentityMatch(item, route.highlightId)
-          || String(item.highlightId || '') === String(route.highlightId)) || null;
-        if (!exact) {
-          return { kind: 'highlight', highlightId: route.highlightId, url: route.url, reason: 'identityMismatch', post: null, stories: matched, creator };
-        }
+      // Group id and the current story item are different. Never pick the first item in the reel.
+      const matched = stories.filter((item) => String(item.highlightId || '') === String(route.highlightId || ''))
+        .map((item) => ({ ...item, kind: 'highlight' }));
+      const exact = route.storyId
+        ? matched.find((item) => storyIdentityMatch(item, route.storyId)) || null
+        : (matched.length === 1 ? matched[0] : null);
+      if (!exact) {
         return {
           kind: 'highlight',
           highlightId: route.highlightId,
           url: route.url,
-          post: exact,
+          reason: matched.length ? 'needsSelection' : 'identityMismatch',
+          post: null,
           stories: matched,
-          creator: exact.author || creator
+          creator
         };
       }
-      return { kind: 'highlight', url: route.url, post: null, reason: 'unrecognized', stories: [], creator };
+      return {
+        kind: 'highlight',
+        highlightId: route.highlightId,
+        url: route.url,
+        post: exact,
+        stories: matched,
+        creator: exact.author || creator
+      };
     }
     if (route.kind === 'explore') {
       return { kind: 'explore', url: route.url, post: null, reason: 'unrecognized', creator, stories: [], posts };

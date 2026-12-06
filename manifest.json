@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "2.3.1",
+  "version": "2.5.0",
   "description": "__MSG_extDesc__",
   "permissions": [
     "activeTab",
@@ -55,6 +55,7 @@
         "shared/theme.js",
         "shared/settings.js",
         "shared/zip-store.js",
+        "shared/mp4-audio.js",
         "shared/notice.js",
         "shared/rating.js",
         "shared/panel.js",

@@ -167,6 +167,7 @@ const context = vm.createContext({
     open() {
       const request = {
         result: {
+          objectStoreNames: { contains() { return false; } },
           createObjectStore(name) { mockStore(name); return { createIndex() {} }; },
           transaction(names) {
             const list = Array.isArray(names) ? names : [names];

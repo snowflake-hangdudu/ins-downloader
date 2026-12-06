@@ -48,6 +48,7 @@ assert.ok(!Model.folderPrefix({ directoryTemplate: '../evil/{author}' }, post));
 assert.equal(Model.folderPrefix({ directoryTemplate: '{author}/{shortcode}' }, post), 'alice/AB12/');
 const unknownDate = settings.filename('{author}-{date}', { author: 'alice', publishDate: 'unknown-date' }, 'jpg');
 assert.equal(unknownDate, 'alice-unknown-date.jpg');
+assert.equal(settings.filename('{title}', { title: 'CON.txt' }, 'jpg').startsWith('_CON'), true);
 const largePost = { ...post, title: '😀'.repeat(100), author: { username: 'a'.repeat(90) } };
 const paths = [1, 2].map(index => Model.postDownloadFilename({ creatorFolders: true }, largePost, '长'.repeat(180) + '.jpg', index, '{title}'));
 assert.notEqual(paths[0], paths[1]);

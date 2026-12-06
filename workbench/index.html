@@ -71,6 +71,8 @@
           <div class="wb-toolbar">
             <div class="wb-tabs" id="task-status-tabs" role="tablist"></div>
             <input class="wb-search" id="task-search" type="search" data-i18n-placeholder="searchPosts" placeholder="Search">
+            <select class="wb-select" id="task-source"></select>
+            <select class="wb-select" id="task-type"></select>
           </div>
           <div class="wb-bulk" id="task-bulk">
             <button type="button" class="wb-btn" data-bulk="pause-all" data-i18n="pauseAll">暂停全部</button>
@@ -96,6 +98,9 @@
           <h1 data-i18n="history">下载历史</h1>
           <div class="wb-toolbar">
             <input class="wb-search" id="history-search" type="search" data-i18n-placeholder="searchHistoryPlaceholder" placeholder="Search history">
+            <input class="wb-search" id="history-author" type="search" placeholder="author">
+            <select class="wb-select" id="history-status"></select>
+            <select class="wb-select" id="history-type"></select>
             <label class="wb-inline-check">
               <input type="checkbox" id="history-group-toggle">
               <span data-i18n="wbHistoryGroup">按 shortcode / postId 分组</span>

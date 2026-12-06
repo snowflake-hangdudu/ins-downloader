@@ -71,7 +71,9 @@
     };
     const base = validate(template).replace(/\{([a-zA-Z]+)\}/g, (_, token) => String(values[token] ?? ''))
       .replace(/[\\/<>:"|?*\x00-\x1f]/g, '_').replace(/[. ]+$/g, '').slice(0, 180) || 'untitled';
-    return (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base) ? '_' : '') + base + '.' + ext;
+    const stem = base.replace(/\.[^.]+$/i, '');
+    const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(base) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem);
+    return (reserved ? '_' : '') + base + '.' + ext;
   }
 
   function normalizePrefs(raw) {
@@ -102,6 +104,7 @@
       zipPackaging: raw?.zipPackaging === true,
       imageConvert: ['original', 'jpeg', 'png', 'webp'].includes(raw?.imageConvert) ? raw.imageConvert : 'original',
       keepOriginalImages: raw?.keepOriginalImages !== false,
+      extractAudio: raw?.extractAudio === true,
       validateMedia: raw?.validateMedia === true,
       panelLayout: ['auto', 'standard', 'compact'].includes(raw?.panelLayout) ? raw.panelLayout : 'auto',
       imageQuality: raw?.imageQuality === 'display' ? 'display' : 'highest',
