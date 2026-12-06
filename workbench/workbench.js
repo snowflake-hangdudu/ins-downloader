@@ -201,6 +201,19 @@
     return p;
   }
 
+  function formatBytes(value) {
+    const bytes = Number(value) || 0;
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+    return (bytes / 1048576).toFixed(1) + ' MB';
+  }
+  function formatSpeed(bps) {
+    const speed = Number(bps) || 0;
+    if (speed < 1) return '';
+    if (speed < 1024) return speed + ' B/s';
+    if (speed < 1048576) return (speed / 1024).toFixed(1) + ' KB/s';
+    return (speed / 1048576).toFixed(1) + ' MB/s';
+  }
   function rowCard(item) {
     const row = document.createElement('article');
     row.className = 'wb-row';
@@ -212,7 +225,19 @@
     title.title = item.filename || item.title || '';
     const sub = document.createElement('p');
     sub.className = 'wb-row-sub';
-    sub.textContent = [item.author, item.filename || item.pageUrl, formatTime(item.updatedAt || item.time || item.downloadedAt)]
+    const progressBits = [];
+    if (item.status === 'downloading' || item.status === 'paused') {
+      const received = Number(item.bytesReceived) || 0;
+      const total = Number(item.totalBytes) || 0;
+      if (total > 0) progressBits.push(formatBytes(received) + ' / ' + formatBytes(total));
+      else if (received) progressBits.push(formatBytes(received));
+      if (item.status === 'downloading') {
+        const speed = formatSpeed(item.speedBps);
+        if (speed) progressBits.push(speed);
+        if (Number(item.progress) > 0) progressBits.push(Math.min(100, Number(item.progress)) + '%');
+      }
+    }
+    sub.textContent = [item.author, item.filename || item.pageUrl, progressBits.join(' · '), formatTime(item.updatedAt || item.time || item.downloadedAt)]
       .filter(Boolean).join(' · ');
     const badge = document.createElement('span');
     badge.className = 'wb-badge is-' + (item.status || 'unknown');
@@ -1002,9 +1027,18 @@
 
     EXT.runtime?.onMessage?.addListener?.((message) => {
       if (message?.type === 'INSTAGRAM_DL_TASKS_CHANGED') {
+        if (document.hidden) return;
         clearTimeout(state.refreshTimer);
-        state.refreshTimer = setTimeout(() => { refreshData().catch(() => {}); }, 250);
+        const delay = message.kind === 'progress' ? 500 : 220;
+        state.refreshTimer = setTimeout(() => { refreshData().catch(() => {}); }, delay);
       }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(state.refreshTimer);
+        return;
+      }
+      refreshData().catch(() => {});
     });
   }
 

@@ -433,3 +433,46 @@ const offlineTask = {};
 await context.applyDownloadFailure(offlineTask, { errorCode: 'NETWORK_DISCONNECTED' });
 assert.equal(offlineTask.status, 'failed');
 
+// OPT-15/23/25: compact task query, progress speed, and light list payloads.
+await send({ type: 'INSTAGRAM_DL_DATA_CLEAR', scope: 'all' });
+await send({ type: 'INSTAGRAM_DL_QUEUE_ADD', tasks: [
+  task('2101', 'task-2101', { title: 'Speed Sample Alpha' }),
+  task('2102', 'task-2102', { title: 'Other Beta', author: 'other_user' })
+] });
+await waitFor(() => stored['instagram-dl-tasks-v1'].filter((item) => item.id.startsWith('task-210')).length === 2, 'query fixtures queued');
+const queryAll = await send({ type: 'INSTAGRAM_DL_TASK_QUERY', limit: 50 });
+assert.equal(queryAll.ok, true);
+assert.equal(Array.isArray(queryAll.items), true);
+assert.equal(queryAll.tasks, undefined, 'TASK_QUERY omits full tasks array');
+assert.ok(queryAll.items.every((item) => Object.prototype.hasOwnProperty.call(item, 'speedBps')));
+const queryOne = await send({ type: 'INSTAGRAM_DL_TASK_QUERY', query: 'speed sample', limit: 10 });
+assert.equal(queryOne.total, 1);
+assert.equal(queryOne.items[0].id, 'task-2101');
+const lightList = await send({ type: 'INSTAGRAM_DL_QUEUE_LIST', light: true, status: 'active', limit: 20 });
+assert.equal(lightList.ok, true);
+assert.ok(Array.isArray(lightList.tasks));
+assert.ok(lightList.tasks.every((item) => !Object.prototype.hasOwnProperty.call(item, 'backupUrls')));
+assert.ok(lightList.tasks.some((item) => item.id === 'task-2101'));
+
+await waitFor(() => Number.isInteger(stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-2101')?.downloadId), 'speed download started');
+const speedTask = stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-2101');
+const speedDownloadId = speedTask.downloadId;
+Object.assign(nativeItems.get(speedDownloadId), { bytesReceived: 1000, totalBytes: 10000, state: 'in_progress' });
+listeners.downloadsChanged.forEach((listener) => listener({ id: speedDownloadId, bytesReceived: { current: 1000 } }));
+await new Promise((resolve) => setTimeout(resolve, 40));
+Object.assign(nativeItems.get(speedDownloadId), { bytesReceived: 3500, totalBytes: 10000, state: 'in_progress' });
+listeners.downloadsChanged.forEach((listener) => listener({ id: speedDownloadId, bytesReceived: { current: 3500 } }));
+{
+  const deadline = Date.now() + 2500;
+  let progressQuery = null;
+  while (Date.now() < deadline) {
+    progressQuery = await send({ type: 'INSTAGRAM_DL_TASK_QUERY', query: 'task-2101' });
+    if (Number(progressQuery?.items?.[0]?.bytesReceived) >= 3500) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(Number(progressQuery?.items?.[0]?.bytesReceived) >= 3500, true, 'live progress patch visible');
+  assert.equal(progressQuery.items[0].status, 'downloading');
+  assert.ok(Object.prototype.hasOwnProperty.call(progressQuery.items[0], 'speedBps'));
+}
+await waitFor(() => Number(stored['instagram-dl-tasks-v1'].find((item) => item.id === 'task-2101')?.bytesReceived) >= 3500, 'coalesced progress persisted');
+

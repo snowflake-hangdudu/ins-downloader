@@ -23,6 +23,86 @@ function serial(task) {
 }
 const pageInfoByTab = new Map();
 const requestedFilenames = new Map();
+const speedSamples = new Map();
+const progressPatches = new Map();
+let progressPersistTimer = 0;
+let progressPersistQueued = false;
+const PAGE_INFO_TTL_MS = 5 * 60 * 1000;
+const PROGRESS_PERSIST_MS = 900;
+
+function prunePageInfoByTab(nowMs = Date.now()) {
+  for (const [tabId, entry] of pageInfoByTab) {
+    if (!entry || nowMs - Number(entry.at || 0) > PAGE_INFO_TTL_MS) pageInfoByTab.delete(tabId);
+  }
+}
+
+function touchSpeed(task, bytesReceived) {
+  if (!task?.id) return;
+  const at = Date.now();
+  const bytes = Math.max(0, Number(bytesReceived) || 0);
+  const prev = speedSamples.get(task.id);
+  if (prev && at > prev.at) {
+    const delta = bytes - prev.bytes;
+    if (delta >= 0) task.speedBps = Math.round((delta * 1000) / (at - prev.at));
+  }
+  speedSamples.set(task.id, { at, bytes });
+}
+
+function clearSpeed(taskId) {
+  if (taskId) speedSamples.delete(taskId);
+}
+
+function rememberProgressPatch(task) {
+  if (!task?.id) return;
+  progressPatches.set(task.id, {
+    bytesReceived: Number(task.bytesReceived) || 0,
+    totalBytes: Number(task.totalBytes) || 0,
+    progress: Number(task.progress) || 0,
+    speedBps: Number(task.speedBps) || 0,
+    updatedAt: Number(task.updatedAt) || now()
+  });
+}
+
+function applyProgressPatches(tasks) {
+  if (!Array.isArray(tasks) || !progressPatches.size) return tasks;
+  for (const [id, patch] of progressPatches) {
+    const task = tasks.find((item) => item.id === id);
+    if (!task || FINISHED.has(task.status)) {
+      progressPatches.delete(id);
+      continue;
+    }
+    Object.assign(task, patch);
+  }
+  return tasks;
+}
+
+function flushProgressPatches(tasks) {
+  applyProgressPatches(tasks);
+  progressPatches.clear();
+  return tasks;
+}
+
+function scheduleProgressPersist() {
+  progressPersistQueued = true;
+  if (progressPersistTimer) return;
+  progressPersistTimer = setTimeout(() => {
+    progressPersistTimer = 0;
+    if (!progressPersistQueued) return;
+    progressPersistQueued = false;
+    serial(async () => {
+      if (!progressPatches.size) return;
+      const state = await stored();
+      flushProgressPatches(state.tasks);
+      await save({ tasks: state.tasks });
+    }).catch(() => {});
+  }, PROGRESS_PERSIST_MS);
+}
+
+if (EXT.tabs?.onRemoved) {
+  EXT.tabs.onRemoved.addListener((tabId) => {
+    pageInfoByTab.delete(tabId);
+  });
+}
 function downloadRequestUrl(value) {
   const url = new URL(value);
   url.hash = `instagram-dl-${crypto.randomUUID()}`;
@@ -253,6 +333,7 @@ async function resourceCacheWrite(post, scopeKey) {
 
 function rememberPageInfo(tabId, url, info) {
   if (!Number.isInteger(tabId) || !info || typeof info !== 'object') return;
+  prunePageInfoByTab();
   pageInfoByTab.set(tabId, { url: String(url || ''), info, at: Date.now() });
 }
 
@@ -501,7 +582,7 @@ async function probeMediaAddress(task) {
 async function stored() {
   const data = await DownloaderKit.runtime.storageGet([TASKS_KEY, HISTORY_KEY, SETTINGS_KEY], EXT);
   return {
-    tasks: Array.isArray(data?.[TASKS_KEY]) ? data[TASKS_KEY] : [],
+    tasks: applyProgressPatches(Array.isArray(data?.[TASKS_KEY]) ? data[TASKS_KEY] : []),
     history: Array.isArray(data?.[HISTORY_KEY]) ? data[HISTORY_KEY] : [],
     settings: data?.[SETTINGS_KEY] && typeof data[SETTINGS_KEY] === 'object' ? data[SETTINGS_KEY] : {}
   };
@@ -510,6 +591,7 @@ async function stored() {
 async function save(values) {
   const update = {};
   if (values.tasks) {
+    flushProgressPatches(values.tasks);
     const terminal = values.tasks.filter(task => FINISHED.has(task.status))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     const keep = new Set(terminal.slice(0, 500));
@@ -1155,12 +1237,15 @@ EXT.downloads.onChanged.addListener((delta) => {
       task.bytesReceived = item.bytesReceived || task.bytesReceived || 0;
       task.totalBytes = item.totalBytes || task.totalBytes || 0;
       task.progress = task.totalBytes > 0 ? Math.min(100, Math.round(task.bytesReceived * 100 / task.totalBytes)) : task.progress || 0;
+      if (task.status === 'downloading') touchSpeed(task, task.bytesReceived);
     }
     const outcome = nativeOutcome(item, delta);
     let terminal = false;
     let alternate = false;
     if (outcome === 'complete' && !invalidCompletedMedia(task, item)) {
       task.status = 'completed'; task.progress = 100;
+      task.speedBps = 0;
+      clearSpeed(task.id);
       task.actualFilename = item?.filename || task.actualFilename || task.filename || '';
       state.history = appendHistory(state.history, task, 'completed');
       await rememberCompletedIndex(task);
@@ -1168,6 +1253,8 @@ EXT.downloads.onChanged.addListener((delta) => {
       terminal = true;
     } else if (outcome === 'complete' && invalidCompletedMedia(task, item)) {
       debugLog('下载到的是网页而不是视频', briefUrl(task.url));
+      clearSpeed(task.id);
+      task.speedBps = 0;
       const result = await recoverFromNativeFailure(task, item, { invalidMedia: true });
       alternate = result.alternate;
       terminal = result.terminal;
@@ -1175,17 +1262,32 @@ EXT.downloads.onChanged.addListener((delta) => {
     } else if (outcome === 'interrupted' && (item?.error === 'USER_CANCELED' || task.status === 'cancelled')) {
       task.status = 'cancelled';
       task.error = '';
+      task.speedBps = 0;
+      clearSpeed(task.id);
       terminal = true;
     } else if (item?.paused || task.status === 'paused') {
       task.status = 'paused';
+      task.speedBps = 0;
+      clearSpeed(task.id);
     } else if (outcome === 'interrupted') {
       debugLog('下载中断', ((item?.error) || '未知') + ' ' + briefUrl(task.url));
+      clearSpeed(task.id);
+      task.speedBps = 0;
       const result = await recoverFromNativeFailure(task, item);
       alternate = result.alternate;
       terminal = result.terminal;
       if (result.failed) state.history = appendHistory(state.history, task, 'failed', task.error);
+    } else if (!outcome && task.status === 'downloading') {
+      // Progress-only: keep UI responsive without rewriting storage every byte tick (OPT-15).
+      task.updatedAt = now();
+      rememberProgressPatch(task);
+      notify('progress');
+      scheduleProgressPersist();
+      return;
     }
     task.updatedAt = now();
+    progressPersistQueued = false;
+    progressPatches.delete(task.id);
     await save({ tasks: state.tasks, history: state.history });
     notify(terminal ? 'terminal' : alternate ? 'tasks' : 'progress');
     requestSchedule();
@@ -1474,7 +1576,7 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
       if (message.confirm !== true) throw new Error(await t('invalidAction'));
       return downloadIndexReset(message.scopeKey);
     }
-    if (type === 'INSTAGRAM_DL_QUEUE_LIST') {
+    if (type === 'INSTAGRAM_DL_QUEUE_LIST' || type === 'INSTAGRAM_DL_TASK_QUERY') {
       const migrated = migrateTaskQueues(state.tasks);
       const finished = await syncActiveDownloads(state);
       if (finished || migrated) {
@@ -1482,7 +1584,51 @@ EXT.runtime.onMessage.addListener((message, sender, respond) => {
         if (finished) notify('terminal');
       }
       requestSchedule();
-      return { ok: true, tasks: state.tasks };
+      if (type === 'INSTAGRAM_DL_QUEUE_LIST' && message.light !== true) {
+        return { ok: true, tasks: state.tasks };
+      }
+      const status = text(message.status || message.filter, 40);
+      const query = text(message.query, 120).toLowerCase();
+      const limit = Math.min(200, Math.max(1, Number(message.limit) || 100));
+      const offset = Math.max(0, Number(message.offset) || 0);
+      let items = state.tasks.slice();
+      if (status && status !== 'all') {
+        items = items.filter((task) => task.status === status
+          || (status === 'downloading' && task.status === 'resolving')
+          || (status === 'active' && ACTIVE.has(task.status)));
+      }
+      if (query) {
+        items = items.filter((task) => [task.title, task.author, task.filename, task.shortcode, task.id]
+          .join(' ').toLowerCase().includes(query));
+      }
+      const total = items.length;
+      items = items.slice(offset, offset + limit).map((task) => ({
+        id: task.id,
+        status: task.status,
+        title: task.title,
+        author: task.author,
+        filename: task.actualFilename || task.filename,
+        shortcode: task.shortcode,
+        progress: task.progress,
+        bytesReceived: task.bytesReceived,
+        totalBytes: task.totalBytes,
+        speedBps: task.speedBps || 0,
+        error: task.error,
+        failureKind: task.failureKind,
+        queue: task.queue,
+        updatedAt: task.updatedAt,
+        createdAt: task.createdAt,
+        pageUrl: task.pageUrl
+      }));
+      // light/TASK_QUERY: return compact rows only; full QUEUE_LIST keeps the legacy tasks array.
+      return {
+        ok: true,
+        tasks: type === 'INSTAGRAM_DL_QUEUE_LIST' ? items : undefined,
+        items,
+        total,
+        offset,
+        limit
+      };
     }
     if (type === 'INSTAGRAM_DL_HISTORY_LIST') return { ok: true, history: state.history };
     if (type === 'INSTAGRAM_DL_HISTORY_CLEAR') { state.history = []; await save({ history: state.history }); notify('history'); return { ok: true }; }

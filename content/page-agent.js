@@ -19,6 +19,8 @@
   let initialHtmlScanned = false;
   const detailCache = new Map();
   const detailFailures = new Map();
+  const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
+  const DETAIL_FAILURE_TTL_MS = 20 * 1000;
   const resolveQueue = [];
   const resolveControllers = new Set();
   let resolveActive = 0;
@@ -28,11 +30,24 @@
   let lastUrl = location.href;
   let scheduled = 0;
 
+  function pruneDetailMaps(nowMs = Date.now()) {
+    for (const [url, entry] of detailCache) {
+      if (!entry || nowMs - Number(entry.at || 0) > DETAIL_CACHE_TTL_MS) detailCache.delete(url);
+    }
+    for (const [url, at] of detailFailures) {
+      if (nowMs - Number(at || 0) > DETAIL_FAILURE_TTL_MS * 3) detailFailures.delete(url);
+    }
+    while (detailCache.size > 30) detailCache.delete(detailCache.keys().next().value);
+    while (detailFailures.size > 80) detailFailures.delete(detailFailures.keys().next().value);
+  }
+
   function ingest(data, extra) {
     if (!data) return;
     Model.collectFromJson(data, collected, extra || {});
     while (collected.posts.size > 400) collected.posts.delete(collected.posts.keys().next().value);
     if (collected.stories.length > 80) collected.stories = collected.stories.slice(-80);
+    if (collected.creators.length > 120) collected.creators = collected.creators.slice(-120);
+    pruneDetailMaps();
   }
 
   function parseMaybeJson(value) {
@@ -466,12 +481,13 @@
     }
     const captured = [...collected.posts.values()].find((post) => post.shortcode === code && (!input.requireViews || post.views != null) && post.media?.length && (!post.expectedMediaCount || post.media.length >= post.expectedMediaCount) && post.media.every((media) => (media.type === 'video' ? media.videoCandidates : media.imageCandidates)?.length));
     if (captured) return Promise.resolve(resolveOutcome(true, captured));
+    pruneDetailMaps();
     const cached = detailCache.get(url);
-    if (cached && (!input.requireViews || cached.post.views != null) && hasPostResources(cached.post) && Date.now() - cached.at < 5 * 60 * 1000) {
+    if (cached && (!input.requireViews || cached.post.views != null) && hasPostResources(cached.post) && Date.now() - cached.at < DETAIL_CACHE_TTL_MS) {
       return Promise.resolve(resolveOutcome(true, cached.post));
     }
     if (cached) detailCache.delete(url);
-    if (Date.now() - (detailFailures.get(url) || 0) < 20000) {
+    if (Date.now() - (detailFailures.get(url) || 0) < DETAIL_FAILURE_TTL_MS) {
       return Promise.resolve(resolveOutcome(false, null, 'cooldown'));
     }
     if (typeof window.fetch !== 'function') return Promise.resolve(resolveOutcome(false, null, 'unsupported'));

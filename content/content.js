@@ -712,6 +712,13 @@
     if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / 1048576).toFixed(1) + ' MB';
   }
+  function formatSpeed(bps) {
+    const speed = Number(bps) || 0;
+    if (speed < 1) return '';
+    if (speed < 1024) return speed + ' B/s';
+    if (speed < 1048576) return (speed / 1024).toFixed(1) + ' KB/s';
+    return (speed / 1048576).toFixed(1) + ' MB/s';
+  }
   function jobProgressSnapshot(task) {
     const received = Number(task.bytesReceived) || 0;
     const total = Number(task.totalBytes) || 0;
@@ -722,8 +729,9 @@
     const transferText = total > 0
       ? formatBytes(received) + ' / ' + formatBytes(total)
       : (received ? formatBytes(received) : '');
+    const speedText = task.status === 'downloading' ? formatSpeed(task.speedBps) : '';
     const failureText = task.status === 'failed' ? String(task.error || t('statusFailed')) : '';
-    const subText = [transferText, failureText].filter(Boolean).join(' · ');
+    const subText = [transferText, speedText, failureText].filter(Boolean).join(' · ');
     const quality = task.quality || (task.mediaType === 'video' ? t('pageTypeVideo') : t('pageTypeImage'));
     return { received, total, pct, known, subText, quality };
   }
@@ -803,8 +811,17 @@
     bindJobActions(row, task);
   }
   let jobRefreshEpoch = 0;
+  function jobPanelShouldPoll() {
+    if (document.hidden) return false;
+    if (!shell.panel?.isOpen?.()) return false;
+    return true;
+  }
   async function refreshJobPanel() {
     if (!jobPanelEl || !jobListEl) return;
+    if (!jobPanelShouldPoll()) {
+      clearTimeout(jobWatchTimer);
+      return;
+    }
     const epoch = ++jobRefreshEpoch;
     const listed = await getTasks().catch(() => null);
     if (epoch !== jobRefreshEpoch || !listed) return;
@@ -871,7 +888,10 @@
     }
     shownJobIds = new Set([...active, ...terminal].map((task) => task.id));
     clearTimeout(jobWatchTimer);
-    if (active.length) jobWatchTimer = setTimeout(() => { refreshJobPanel().catch(() => {}); }, 900);
+    if (active.length && jobPanelShouldPoll()) {
+      const downloading = active.some((task) => task.status === 'downloading' || task.status === 'resolving');
+      jobWatchTimer = setTimeout(() => { refreshJobPanel().catch(() => {}); }, downloading ? 900 : 1600);
+    }
     const keep = new Set(tasks.map((task) => task.id));
     [...jobListEl.children].forEach((row) => {
       if (!keep.has(row.dataset.jobId)) row.remove();
@@ -2827,6 +2847,10 @@
       return undefined;
     }
     if (message?.type === 'INSTAGRAM_DL_TASKS_CHANGED') {
+      if (!jobPanelShouldPoll()) {
+        clearTimeout(jobWatchTimer);
+        return undefined;
+      }
       clearTimeout(jobWatchTimer);
       jobWatchTimer = setTimeout(() => { refreshJobPanel().catch(() => {}); }, message.kind === 'progress' ? 900 : 280);
       return undefined;
@@ -2834,6 +2858,13 @@
     return undefined;
   });
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      clearTimeout(jobWatchTimer);
+      return;
+    }
+    if (jobPanelShouldPoll()) refreshJobPanel().catch(() => {});
+  });
   DownloaderKit.i18n?.ready?.then(() => {
     applyLanguage();
   }).catch(() => {});
