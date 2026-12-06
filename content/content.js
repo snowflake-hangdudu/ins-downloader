@@ -936,7 +936,7 @@
     }
     return {
       ...media,
-      type: 'image',
+      type: 'cover',
       originalMediaId: media.id || '',
       id: String(media.id || 'media') + '-cover',
       imageCandidates: candidates,
@@ -1190,36 +1190,12 @@
 
   async function maybeExtractAudio(post, media, resource) {
     if (prefs.extractAudio !== true || media?.type !== 'video' || !resource?.url) return;
-    if (!DownloaderKit.mp4Audio?.extractAudioM4a) {
-      setStatus(t('audioExtractFailed') || 'Audio extract is unavailable in this build.', 'warn');
-      return;
-    }
     try {
-      const response = await fetch(resource.url, { credentials: 'include', cache: 'no-store' });
-      if (!response.ok) throw new Error('fetch ' + response.status);
-      const buffer = await response.arrayBuffer();
-      const extracted = DownloaderKit.mp4Audio.extractAudioM4a(buffer);
-      if (!extracted?.ok) {
-        const reason = extracted?.errorCode === 'no_audio'
-          ? (t('audioNoTrack') || 'No audio track')
-          : (extracted?.errorCode || 'unsupported');
-        setStatus((t('audioExtractFailed') || 'Audio extract failed') + ': ' + reason, 'warn');
-        return;
-      }
-      let binary = '';
-      const bytes = extracted.bytes;
-      for (let offset = 0; offset < bytes.length; offset += 0x2000) {
-        binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x2000));
-      }
-      const dataUrl = 'data:audio/mp4;base64,' + btoa(binary);
-      if (dataUrl.length > 12 * 1024 * 1024) throw new Error('too large');
       const leaf = String(await taskFilename(post, media, resource) || 'audio.mp4').replace(/^.*\//, '').replace(/\.[a-z0-9]{1,8}$/i, '') + '.m4a';
-      const saved = await send('INSTAGRAM_DL_SAVE_FILE', {
-        dataUrl,
+      const saved = await send('INSTAGRAM_DL_EXTRACT_AUDIO', {
+        url: resource.url,
         filename: Model.folderPrefix(prefs, post) + leaf,
         saveAs: prefs.downloadLocation === 'ask',
-        track: true,
-        outputVariant: 'm4a',
         shortcode: post.shortcode || '',
         postId: post.id || post.shortcode || '',
         mediaId: media.id || '',
@@ -1230,15 +1206,26 @@
         downloadKey: downloadKey(post, media) + ':m4a',
         recordHistory: prefs.recordHistory !== false
       });
-      if (!saved?.ok) throw new Error(saved?.error || 'save failed');
+      if (!saved?.ok) throw new Error(saved?.error || saved?.errorCode || 'save failed');
       setStatus(t('audioExtracted') || 'Audio saved as M4A. The video file is unchanged.', 'info');
     } catch (error) {
-      setStatus((t('audioExtractFailed') || 'Audio extract failed') + ' ' + (error?.message || ''), 'warn');
+      const code = String(error?.message || '');
+      const reason = code === 'no_audio' ? (t('audioNoTrack') || 'No audio track') : code;
+      setStatus((t('audioExtractFailed') || 'Audio extract failed') + ' ' + reason, 'warn');
     }
   }
 
   async function enqueueMedia(post, items, options) {
     const opts = options || {};
+    const authorName = String(post?.author?.username || '').replace(/^@/, '').trim().toLowerCase();
+    if (authorName) {
+      const storedCreators = await DownloaderKit.runtime.storageGet('instagram-dl-creators-v1', EXT).catch(() => ({}));
+      const list = storedCreators?.['instagram-dl-creators-v1'];
+      if (Array.isArray(list) && list.some((item) => String(item.username || '').toLowerCase() === authorName && item.rule === 'skip')) {
+        setStatus(t('creatorSkipped') || 'New downloads for this creator are skipped.', 'warn');
+        return { added: 0, skipped: items.length };
+      }
+    }
     if ((opts.queue || 'current') === 'current') {
       const route = Model.routeFromUrl(location.href);
       if ((route.kind === 'post' || route.kind === 'reel' || route.kind === 'story' || route.kind === 'highlight') && !postMatchesRoute(post, route)) {

@@ -96,7 +96,11 @@
       wbUnsupportedLink: '暂不支持',
       wbBatchLimit: '单次最多 100 条链接',
       extractAudio: '提取音轨',
-      audioExtractNote: '只从已下载的 MP4 中本地拆出 AAC 音轨并保存为 M4A，同时保留视频。没有音轨或不支持的结构会提示失败。'
+      audioExtractNote: '只从已下载的 MP4 中本地拆出 AAC 音轨并保存为 M4A，同时保留视频。没有音轨或不支持的结构会提示失败。',
+      wbPrioritize: '优先',
+      wbSkipCreator: '跳过新下载',
+      wbAllowCreator: '允许下载',
+      creatorSkipped: '已按创作者规则跳过新下载'
     },
     en: {
       wbNavOverview: 'Overview',
@@ -163,7 +167,11 @@
       wbUnsupportedLink: 'Not supported',
       wbBatchLimit: 'At most 100 links per batch',
       extractAudio: 'Extract audio',
-      audioExtractNote: 'Locally remux an AAC track from a video you can already save, write a real M4A, and keep the video. Missing or unsupported audio is reported.'
+      audioExtractNote: 'Locally remux an AAC track from a video you can already save, write a real M4A, and keep the video. Missing or unsupported audio is reported.',
+      wbPrioritize: 'Prioritize',
+      wbSkipCreator: 'Skip new downloads',
+      wbAllowCreator: 'Allow downloads',
+      creatorSkipped: 'New downloads for this creator are skipped'
     }
   };
 
@@ -276,7 +284,7 @@
   function taskActions(task) {
     if (task.status === 'downloading' || task.status === 'resolving') return [['pause', t('pause')], ['cancel', t('cancel')]];
     if (task.status === 'paused') return [['resume', t('resume')], ['cancel', t('cancel')]];
-    if (task.status === 'waiting') return [['cancel', t('cancel')]];
+    if (task.status === 'waiting') return [['prioritize', t('wbPrioritize')], ['cancel', t('cancel')]];
     if (task.status === 'failed' || task.status === 'cancelled') return [['retry', t('retryTask')]];
     return [];
   }
@@ -442,14 +450,15 @@
     const taskDone = uniqueRecords(state.tasks.filter((task) => !historyDone.seen.has(String(task.attemptId || task.id || ''))), 'completed');
     const taskFail = uniqueRecords(state.tasks.filter((task) => !historyFail.seen.has(String(task.attemptId || task.id || ''))), 'failed');
     const today = uniqueRecords(state.history, 'completed', todayStart);
+    const statsSource = state.stats || {};
     const counts = {
-      downloading: state.tasks.filter((task) => task.status === 'downloading').length,
-      resolving: state.tasks.filter((task) => task.status === 'resolving').length,
-      waiting: state.tasks.filter((task) => task.status === 'waiting').length,
-      paused: state.tasks.filter((task) => task.status === 'paused').length,
-      completed: historyDone.count + taskDone.count,
-      failed: historyFail.count + taskFail.count,
-      today: today.count,
+      downloading: Number.isFinite(statsSource.downloading) ? statsSource.downloading : state.tasks.filter((task) => task.status === 'downloading').length,
+      resolving: Number.isFinite(statsSource.resolving) ? statsSource.resolving : state.tasks.filter((task) => task.status === 'resolving').length,
+      waiting: Number.isFinite(statsSource.waiting) ? statsSource.waiting : state.tasks.filter((task) => task.status === 'waiting').length,
+      paused: Number.isFinite(statsSource.paused) ? statsSource.paused : state.tasks.filter((task) => task.status === 'paused').length,
+      completed: Number.isFinite(statsSource.completed) ? statsSource.completed : historyDone.count + taskDone.count,
+      failed: Number.isFinite(statsSource.failed) ? statsSource.failed : historyFail.count + taskFail.count,
+      today: Number.isFinite(statsSource.today) ? statsSource.today : today.count,
       speed: formatSpeed(speedBps, true)
     };
     const stats = $('overview-stats');
@@ -857,7 +866,8 @@
       profileUrl: creator.profileUrl || '',
       postCount: creator.postCount,
       updatedAt: creator.updatedAt || creator.savedAt || 0,
-      favorite: creator.favorite === true
+      favorite: creator.favorite === true,
+      rule: creator.rule === 'skip' ? 'skip' : 'allow'
     }));
     await storageSet({ [CREATORS_KEY]: payload });
     state.creators = creatorsFromSources(payload, state.history);
@@ -914,6 +924,40 @@
         }
       });
       actions.appendChild(fav);
+      const skip = document.createElement('button');
+      skip.type = 'button';
+      skip.className = 'wb-btn' + (creator.rule === 'skip' ? ' wb-btn-danger' : '');
+      skip.textContent = creator.rule === 'skip' ? t('wbAllowCreator') : t('wbSkipCreator');
+      skip.addEventListener('click', async () => {
+        skip.disabled = true;
+        try {
+          const next = state.creators.map((item) => {
+            if (String(item.username || '').toLowerCase() !== String(creator.username || '').toLowerCase()) return item;
+            return { ...item, rule: item.rule === 'skip' ? 'allow' : 'skip' };
+          });
+          await persistCreators(next);
+        } catch (error) {
+          alert(error.message || t('actionFailed'));
+        } finally {
+          skip.disabled = false;
+        }
+      });
+      actions.appendChild(skip);
+      const detail = document.createElement('button');
+      detail.type = 'button';
+      detail.className = 'wb-btn';
+      detail.textContent = t('wbDetails');
+      detail.addEventListener('click', () => {
+        const key = String(creator.username || '').toLowerCase();
+        const rows = state.history.filter((item) => String(item.author || '').replace(/^@/, '').toLowerCase() === key).slice(0, 8);
+        const box = document.createElement('div');
+        box.className = 'wb-meta';
+        box.textContent = rows.length
+          ? rows.map((item) => [item.status, item.filename || item.shortcode].filter(Boolean).join(' ')).join(' · ')
+          : t('historyEmpty');
+        row.appendChild(box);
+      });
+      actions.appendChild(detail);
       if (creator.profileUrl || creator.username) {
         const open = document.createElement('a');
         open.className = 'wb-btn';
@@ -1525,6 +1569,7 @@
       };
       prev.displayName = item.displayName || prev.displayName;
       prev.favorite = item.favorite === true || prev.favorite === true;
+      prev.rule = item.rule === 'skip' ? 'skip' : (prev.rule || 'allow');
       prev.updatedAt = Math.max(prev.updatedAt, Number(item.updatedAt || item.savedAt) || 0);
       map.set(key, prev);
     });
@@ -1534,15 +1579,23 @@
     });
   }
 
-  async function refreshData() {
+  async function refreshData(options) {
+    const tasksOnly = options && options.tasksOnly === true;
     try {
-      const [queue, historyResult, stored] = await Promise.all([
-        send('INSTAGRAM_DL_QUEUE_LIST'),
-        send('INSTAGRAM_DL_HISTORY_LIST'),
+      const jobs = [
+        send('INSTAGRAM_DL_TASK_QUERY', { limit: 200, offset: 0 }),
+        tasksOnly ? Promise.resolve(null) : send('INSTAGRAM_DL_HISTORY_LIST', { limit: 200, offset: 0 }),
         storageGet([SETTINGS_KEY, CREATORS_KEY])
-      ]);
-      state.tasks = Array.isArray(queue.tasks) ? queue.tasks : [];
-      state.history = Array.isArray(historyResult.history) ? historyResult.history : [];
+      ];
+      const [queue, historyResult, stored] = await Promise.all(jobs);
+      state.tasks = Array.isArray(queue.items) ? queue.items : [];
+      state.stats = queue.stats || state.stats || null;
+      state.taskTotal = Number(queue.total) || state.tasks.length;
+      if (!tasksOnly && historyResult) {
+        state.history = Array.isArray(historyResult.history) ? historyResult.history : [];
+        state.historyTotal = Number(historyResult.total) || state.history.length;
+        if (historyResult.stats) state.stats = historyResult.stats;
+      }
       state.settings = { ...DEFAULT_SETTINGS, ...(stored?.[SETTINGS_KEY] || {}) };
       state.creators = creatorsFromSources(stored?.[CREATORS_KEY], state.history);
       state.loadError = '';
@@ -1823,7 +1876,7 @@
         if (document.hidden) return;
         clearTimeout(state.refreshTimer);
         const delay = message.kind === 'progress' ? 500 : 220;
-        state.refreshTimer = setTimeout(() => { refreshData().catch(() => {}); }, delay);
+        state.refreshTimer = setTimeout(() => { refreshData({ tasksOnly: message.kind === 'progress' }).catch(() => {}); }, delay);
       }
     });
     document.addEventListener('visibilitychange', () => {
